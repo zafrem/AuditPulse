@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { AuditPulseStore } from '../db.js';
+import { decryptString, encryptString, resolveEvidenceKey } from './crypto.js';
 import type {
   EvaluationRun,
   NotificationDeliveryRecord,
@@ -39,9 +40,19 @@ export function loadNotificationSettings(store: AuditPulseStore): NotificationSe
   }
   try {
     const parsed = JSON.parse(raw) as Partial<NotificationSettings>;
+    let webhookUrl = parsed.webhookUrl ?? '';
+    if (webhookUrl) {
+      try {
+        webhookUrl = decryptString(webhookUrl, resolveEvidenceKey(store.dataDir));
+      } catch {
+        // 키 변경 등으로 복호화 실패 시 안전하게 빈 값으로 폴백
+        webhookUrl = '';
+      }
+    }
     return {
       ...DEFAULT_NOTIFICATION_SETTINGS,
       ...parsed,
+      webhookUrl,
       events: {
         ...DEFAULT_NOTIFICATION_SETTINGS.events,
         ...(parsed.events ?? {}),
@@ -52,14 +63,64 @@ export function loadNotificationSettings(store: AuditPulseStore): NotificationSe
   }
 }
 
+/**
+ * SSRF 방지: Webhook URL의 스킴과 호스트를 검증한다.
+ * - http/https 외 스킴 차단
+ * - 루프백(localhost/127.x/::1/0.0.0.0) 및 링크로컬/클라우드 메타데이터(169.254.x/fe80:/metadata.google.internal) 항상 차단
+ * - 사설망 IP(10.x/172.16-31.x/192.168.x/fc00::/fd00::)는 ALLOW_PRIVATE_WEBHOOK_URL=true 일 때만 허용
+ */
+export function validateWebhookUrl(rawUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('올바른 Webhook URL 형식이 아닙니다.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Webhook URL은 http:// 또는 https:// 로 시작해야 합니다.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    /^127\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^fe[89ab][0-9a-f]:/i.test(host) ||
+    /^::ffff:(?:127\.|169\.254\.|0\.0\.0\.0)/i.test(host)
+  ) {
+    throw new Error('보안 정책상 루프백·링크로컬·클라우드 메타데이터 주소는 Webhook URL로 사용할 수 없습니다.');
+  }
+
+  const allowPrivate = process.env.ALLOW_PRIVATE_WEBHOOK_URL === 'true';
+  if (!allowPrivate) {
+    const isPrivateV4 =
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(?:1[6-9]|2\d|3[01])\./.test(host) ||
+      /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host);
+    const isPrivateV6 = /^f[cd][0-9a-f]{2}:/i.test(host) || /^::ffff:(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/i.test(host);
+    if (isPrivateV4 || isPrivateV6) {
+      throw new Error(
+        '보안 정책상 사설망 IP는 기본적으로 Webhook URL로 허용되지 않습니다(사내 릴레이 사용 시 ALLOW_PRIVATE_WEBHOOK_URL=true 설정).',
+      );
+    }
+  }
+}
+
 export function saveNotificationSettings(
   store: AuditPulseStore,
   patch: Partial<NotificationSettings>,
 ): NotificationSettings {
   const current = loadNotificationSettings(store);
   const nextUrl = patch.webhookUrl !== undefined ? patch.webhookUrl.trim() : current.webhookUrl;
-  if (nextUrl && !/^https?:\/\/.+/.test(nextUrl)) {
-    throw new Error('Webhook URL은 http:// 또는 https:// 로 시작해야 합니다.');
+  if (nextUrl) {
+    validateWebhookUrl(nextUrl);
   }
   const intervalHours =
     patch.scheduledReportIntervalHours !== undefined
@@ -78,7 +139,11 @@ export function saveNotificationSettings(
     lastScheduledReportAt:
       patch.lastScheduledReportAt !== undefined ? patch.lastScheduledReportAt : current.lastScheduledReportAt,
   };
-  store.setMeta(META_KEY, JSON.stringify(next));
+  const persisted: NotificationSettings = {
+    ...next,
+    webhookUrl: next.webhookUrl ? encryptString(next.webhookUrl, resolveEvidenceKey(store.dataDir)) : '',
+  };
+  store.setMeta(META_KEY, JSON.stringify(persisted));
   return next;
 }
 

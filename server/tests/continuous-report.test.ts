@@ -26,24 +26,25 @@ test('상시 점검 운영 리포트: Drift(이탈·개선), 개선과제 지연
   // 기준 평가 1회차
   const baseline = monitor.executeEvaluation('INITIAL', 'tester');
 
-  // 현황 변경: 관리자 MFA 끄기(PASS→FAIL 이탈), 내부감사 완료(FAIL→PASS 개선) + 만료 임박 증적 추가
+  // 현황 변경: 관리자 MFA 끄기(PASS→FAIL 이탈), 접속기록 730일(FAIL→PASS 개선) + 만료 임박 증적 추가
   const posture = store.getCurrentPosture();
-  const now = new Date('2026-12-12T12:00:00Z');
+  const reportNow = new Date('2026-12-12T12:00:00Z');
+  const snapshotUpdatedAt = new Date(Math.max(Date.now(), Date.parse(posture.updatedAt)) + 1000).toISOString();
   store.savePostureSnapshot({
     ...posture,
     id: 'posture-after',
-    updatedAt: now.toISOString(),
+    updatedAt: snapshotUpdatedAt,
     facts: {
       ...posture.facts,
       'tech.admin_mfa_enabled': {
         ...posture.facts['tech.admin_mfa_enabled'],
         value: false,
-        updatedAt: now.toISOString(),
+        collectedAt: snapshotUpdatedAt,
       },
       'tech.access_log_retention_days': {
         ...posture.facts['tech.access_log_retention_days'],
         value: 730,
-        updatedAt: now.toISOString(),
+        collectedAt: snapshotUpdatedAt,
       },
     },
     evidences: {
@@ -57,7 +58,7 @@ test('상시 점검 운영 리포트: Drift(이탈·개선), 개선과제 지연
         renewalCycleDays: 365,
         owner: '보안팀',
         sha256: 'abc123',
-        uploadedAt: now.toISOString(),
+        uploadedAt: reportNow.toISOString(),
       },
       'admin.risk_assessment_completed': {
         id: 'ev-expired',
@@ -68,7 +69,7 @@ test('상시 점검 운영 리포트: Drift(이탈·개선), 개선과제 지연
         renewalCycleDays: 365,
         owner: '보안팀',
         sha256: 'def456',
-        uploadedAt: now.toISOString(),
+        uploadedAt: reportNow.toISOString(),
       },
     },
   });
@@ -93,11 +94,11 @@ test('상시 점검 운영 리포트: Drift(이탈·개선), 개선과제 지연
     osVersion: '6.1',
     capabilities: ['tech.admin_mfa_enabled'],
     labels: {},
-    registeredAt: now.toISOString(),
-    lastHeartbeatAt: now.toISOString(),
+    registeredAt: reportNow.toISOString(),
+    lastHeartbeatAt: reportNow.toISOString(),
     healthState: 'ONLINE',
     activePolicyVersion: 'v1',
-    collectors: [{ collectorName: 'aws_iam_mfa', state: 'OK', lastCollectedAt: now.toISOString(), errorCode: '' }],
+    collectors: [{ collectorName: 'aws_iam_mfa', state: 'OK', lastCollectedAt: reportNow.toISOString(), errorCode: '' }],
   });
   store.upsertAgent({
     agentId: 'agt-degraded',
@@ -110,15 +111,15 @@ test('상시 점검 운영 리포트: Drift(이탈·개선), 개선과제 지연
     osVersion: '6.1',
     capabilities: ['tech.access_log_retention_days'],
     labels: {},
-    registeredAt: now.toISOString(),
-    lastHeartbeatAt: now.toISOString(),
+    registeredAt: reportNow.toISOString(),
+    lastHeartbeatAt: reportNow.toISOString(),
     healthState: 'DEGRADED',
     activePolicyVersion: 'v1',
     collectors: [
       {
         collectorName: 'sf_access_log_retention',
         state: 'WARNING',
-        lastCollectedAt: now.toISOString(),
+        lastCollectedAt: reportNow.toISOString(),
         errorCode: 'UPSTREAM_STALE',
       },
     ],
@@ -126,7 +127,7 @@ test('상시 점검 운영 리포트: Drift(이탈·개선), 개선과제 지연
 
   const report = buildContinuousOpsReport({
     periodDays: 30,
-    now,
+    now: reportNow,
     latestRun: latest,
     baselineRun: baseline,
     trend: store.listEvaluationRuns(50),
@@ -180,6 +181,76 @@ test('상시 점검 운영 리포트: Drift(이탈·개선), 개선과제 지연
   assert.equal(wb.worksheets[1].name, '상태 변화(Drift)');
   assert.equal(wb.worksheets[2].name, '개선과제·증적만료');
   assert.equal(wb.worksheets[3].name, '에이전트·평가추이');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('상시 점검 운영 리포트: Protobuf 에이전트 상태(AGENT_HEALTH_STATE_*, COLLECTOR_STATE_OK)와 FAIL→UNKNOWN Drift 분류 정합성', () => {
+  const dir = makeTempDir('auditpulse-cont-proto-');
+  const store = new AuditPulseStore(dir);
+  const monitor = new ContinuousMonitor(store);
+  const baseRun = monitor.executeEvaluation('INITIAL', 'tester');
+
+  const baseRule = baseRun.results[0];
+  const fakeBaseline = {
+    ...baseRun,
+    id: 'eval-base',
+    results: [{ ...baseRule, ruleId: 'RULE-TEST-1', status: 'FAIL' as const }],
+  };
+  const fakeLatest = {
+    ...baseRun,
+    id: 'eval-latest',
+    results: [{ ...baseRule, ruleId: 'RULE-TEST-1', status: 'UNKNOWN' as const }],
+  };
+
+  const now = new Date();
+  const report = buildContinuousOpsReport({
+    periodDays: 7,
+    now,
+    latestRun: fakeLatest,
+    baselineRun: fakeBaseline,
+    trend: [],
+    posture: store.getCurrentPosture(),
+    agents: [
+      {
+        agentId: 'agt-1',
+        hostIdentifier: 'host-1',
+        displayName: 'AWS Real',
+        agentType: 'AGENT_TYPE_CLOUD_AWS',
+        networkZone: 'CLOUD_VPC',
+        agentVersion: '0.1.0',
+        osName: 'linux',
+        osVersion: '6.1',
+        capabilities: [],
+        labels: {},
+        sessionToken: 'hidden',
+        tokenExpiresAt: now.toISOString(),
+        registeredAt: now.toISOString(),
+        lastHeartbeatAt: now.toISOString(),
+        lastReportAt: now.toISOString(),
+        uptimeSeconds: 100,
+        healthState: 'AGENT_HEALTH_STATE_ONLINE',
+        collectors: [
+          { collectorName: 'aws_iam', state: 'COLLECTOR_STATE_OK', lastCollectedAt: now.toISOString(), errorCode: '' },
+        ],
+      },
+    ],
+    agentReports: [],
+    actions: [],
+    lawChanges: [],
+    proposals: [],
+    auditChainValid: true,
+  });
+
+  // Protobuf 상태명이 정상 인식되고 건강한 COLLECTOR_STATE_OK는 이슈 수집기로 잡히지 않아야 함
+  assert.equal(report.agentHealth.onlineCount, 1);
+  assert.equal(report.readinessKpi.onlineAgentRate, 100);
+  assert.equal(report.agentHealth.agents[0].issueCollectors.length, 0);
+
+  // FAIL -> UNKNOWN 은 개선(improved)이 아니라 관측 중단(otherChanged)으로 분류되어야 함
+  assert.equal(report.drift.improved.length, 0);
+  assert.equal(report.drift.otherChanged.length, 1);
+  assert.equal(report.drift.otherChanged[0].ruleId, 'RULE-TEST-1');
 
   fs.rmSync(dir, { recursive: true, force: true });
 });

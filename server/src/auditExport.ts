@@ -117,6 +117,22 @@ export class AuditExporter {
       this.warn(`감사 로그 내보내기 실패: ${(err as Error).message}`);
     }
   }
+
+  /** 데이터 전체 초기화 시 감사 로그 내보내기 파일과 해시 체인 상태를 제네시스 상태로 재설정한다. */
+  reset(): void {
+    this.seq = 0;
+    this.prevHash = GENESIS_HASH;
+    this.warned = false;
+    if (this.mode === 'file') {
+      try {
+        if (fs.existsSync(this.file)) {
+          fs.unlinkSync(this.file);
+        }
+      } catch (err) {
+        this.warn(`감사 로그 내보내기 파일 초기화 실패: ${(err as Error).message}`);
+      }
+    }
+  }
 }
 
 export interface AuditVerifyResult {

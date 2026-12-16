@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { FRAMEWORKS_DIR } from '../paths.js';
-import type { EvaluationRun, EvaluationStatus, RuleEvaluationItem } from '../types.js';
+import type { ConditionClause, EvaluationRule, EvaluationRun, EvaluationStatus, PostureSnapshot, RuleEvaluationItem } from '../types.js';
 import { loadControlMaster, type ControlMaster } from './controls.js';
+import { evaluateSingleCondition } from './evaluator.js';
+import { getFactField } from './schema.js';
 import { provenanceLines, type Provenance } from './provenance.js';
 
 export interface FrameworkManifest {
@@ -16,6 +18,8 @@ export interface FrameworkManifest {
   description: string;
   controlsFile: string;
   crosswalkFile?: string;
+  /** 통제코드별 자체 정형 평가 조건(사내 내규 강화/완화 임계치 등) */
+  conditionsFile?: string;
   lawsDir?: string;
   docs?: Record<string, string>;
   domains: string[];
@@ -27,6 +31,8 @@ export interface LoadedFrameworkPack {
   controls: ControlMaster[];
   /** 통제코드 -> AuditPulse 규칙 ID 목록 (미지정 시 기본 isms-p 직접 매핑 사용) */
   crosswalk: Record<string, string[]> | null;
+  /** 통제코드 -> 자체 정형 조건 (사내 내규는 대체 평가, 외부 인증 팩은 추가 강화 기준 보수적 병합) */
+  conditions: Record<string, ConditionClause | ConditionClause[]> | null;
 }
 
 export type FrameworkControlStatus = EvaluationStatus | 'UNMAPPED';
@@ -109,7 +115,15 @@ function loadPackFromDir(packDir: string): LoadedFrameworkPack | null {
     }
   }
 
-  return { manifest, dir: packDir, controls, crosswalk };
+  let conditions: Record<string, ConditionClause | ConditionClause[]> | null = null;
+  if (manifest.conditionsFile) {
+    const condPath = path.join(packDir, manifest.conditionsFile);
+    if (fs.existsSync(condPath)) {
+      conditions = JSON.parse(fs.readFileSync(condPath, 'utf-8')) as Record<string, ConditionClause | ConditionClause[]>;
+    }
+  }
+
+  return { manifest, dir: packDir, controls, crosswalk, conditions };
 }
 
 /**
@@ -153,11 +167,15 @@ function rollupStatuses(items: RuleEvaluationItem[]): EvaluationStatus {
 
 /**
  * 단일 EvaluationRun(Collect Once)을 임의의 프레임워크 팩 기준(Comply Many)으로 투영 평가한다.
+ * 팩에 자체 조건(conditions.json)이 정의되어 있고 posture가 전달되면 커스텀 임계치를 직접 결정론적 평가한다.
  */
 export function evaluateFrameworkFromRun(
   pack: LoadedFrameworkPack,
   run: EvaluationRun,
+  posture?: PostureSnapshot,
+  referenceDate?: Date,
 ): FrameworkEvaluationView {
+  const refDate = referenceDate ?? new Date(run.executedAt);
   const byRuleId = new Map(run.results.map((r) => [r.ruleId, r]));
   const byControlCode = new Map<string, RuleEvaluationItem[]>();
   for (const r of run.results) {
@@ -175,6 +193,45 @@ export function evaluateFrameworkFromRun(
         .filter((x): x is RuleEvaluationItem => Boolean(x));
     } else {
       linked = byControlCode.get(ctrl.code) ?? [];
+    }
+
+    const rawCond = pack.conditions?.[ctrl.code];
+    const customConditions = rawCond ? (Array.isArray(rawCond) ? rawCond : [rawCond]) : [];
+
+    if (customConditions.length > 0 && posture) {
+      const condEvals = customConditions.map((c) => evaluateSingleCondition(c, posture, refDate));
+      const condStatuses = condEvals.map((e) => e.status);
+
+      // 사내 내규(internal) 팩은 자체 조건이 최우선이며, 외부 인증/규제 팩은 Crosswalk 규칙 + 자체 강화 조건을 보수적으로 병합한다.
+      const isInternal = pack.manifest.category === 'internal';
+      const combinedStatuses: EvaluationStatus[] = isInternal
+        ? condStatuses
+        : [...linked.map((r) => r.status), ...condStatuses];
+
+      const nonNa = combinedStatuses.filter((s) => s !== 'N/A');
+      let worst: EvaluationStatus = 'N/A';
+      if (nonNa.length > 0) {
+        worst = 'PASS';
+        for (const st of nonNa) {
+          if (WORST_PRIORITY[st] > WORST_PRIORITY[worst]) worst = st;
+        }
+      }
+
+      const reasons = isInternal
+        ? condEvals.map((e) => `[${e.status}] 자체 기준 평가: ${e.detail}`)
+        : [
+            ...linked.map((r) => `[${r.status}] ${r.ruleId}: ${r.reason}`),
+            ...condEvals.map((e) => `[${e.status}] ${pack.manifest.shortName} 추가 기준: ${e.detail}`),
+          ];
+
+      return {
+        code: ctrl.code,
+        name: ctrl.name,
+        domain: ctrl.domain,
+        status: worst,
+        linkedRuleIds: linked.map((r) => r.ruleId),
+        reasons,
+      };
     }
 
     if (linked.length === 0) {
@@ -212,9 +269,11 @@ export function evaluateFrameworkFromRun(
     const unknown = rows.filter((r) => r.status === 'UNKNOWN').length;
     const na = rows.filter((r) => r.status === 'N/A').length;
     const unmapped = rows.filter((r) => r.status === 'UNMAPPED').length;
-    const applicable = rows.length - na - unmapped;
-    const score = pass + warn * 0.8 + partial * 0.5;
-    const complianceRate = applicable > 0 ? Math.round((score / applicable) * 1000) / 10 : 0;
+    const mapped = rows.length - unmapped;
+    const applicable = mapped - na;
+    // 메인 evaluator.ts와 동일한 기준: WARN은 현재 충족(만료 임박 경고), PARTIAL/FAIL/UNKNOWN은 미충족
+    const complianceRate =
+      applicable > 0 ? Math.round(((pass + warn) / applicable) * 1000) / 10 : mapped > 0 ? 100 : 0;
     return { domain, total: rows.length, applicable, pass, warn, partial, fail, unknown, na, unmapped, complianceRate };
   });
 
@@ -227,9 +286,12 @@ export function evaluateFrameworkFromRun(
   const unmappedCount = controlResults.filter((r) => r.status === 'UNMAPPED').length;
   const mappedControls = controlResults.length - unmappedCount;
   const applicableControls = mappedControls - naCount;
-  const totalScore = passCount + warnCount * 0.8 + partialCount * 0.5;
   const complianceRate =
-    applicableControls > 0 ? Math.round((totalScore / applicableControls) * 1000) / 10 : 0;
+    applicableControls > 0
+      ? Math.round(((passCount + warnCount) / applicableControls) * 1000) / 10
+      : mappedControls > 0
+        ? 100
+        : 0;
 
   return {
     framework: {
@@ -307,4 +369,257 @@ export function generateFrameworkMarkdownReport(
   lines.push('');
   lines.push(`> **면책 고지**: 본 리포트는 AuditPulse에서 수집·정규화된 공통 팩트를 ${view.framework.shortName} 통제 기준에 자동 매핑해 산출한 내부 자체 점검 참고 자료이며, 공인 인증심사를 대체하지 않습니다.`);
   return lines.join('\n');
+}
+
+export interface FrameworkImpactRef {
+  frameworkId: string;
+  shortName: string;
+  controlCodes: string[];
+}
+
+/**
+ * 규칙 ID별로 영향을 받는 모든 프레임워크 팩과 통제코드를 역인덱싱한다.
+ * 개선과제(Action Item) 우선순위 및 "1건 조치 시 동시 개선 인증 수" 표시에 사용한다.
+ */
+export function buildRuleFrameworkImpactMap(
+  packs: LoadedFrameworkPack[],
+  rules: EvaluationRule[],
+): Map<string, FrameworkImpactRef[]> {
+  const byRule = new Map<string, Map<string, { shortName: string; codes: Set<string> }>>();
+
+  for (const pack of packs) {
+    for (const ctrl of pack.controls) {
+      const ruleIds = pack.crosswalk
+        ? pack.crosswalk[ctrl.code] ?? []
+        : rules.filter((r) => r.ismspControlCode === ctrl.code).map((r) => r.ruleId);
+      for (const rid of ruleIds) {
+        let fwMap = byRule.get(rid);
+        if (!fwMap) {
+          fwMap = new Map();
+          byRule.set(rid, fwMap);
+        }
+        let entry = fwMap.get(pack.manifest.id);
+        if (!entry) {
+          entry = { shortName: pack.manifest.shortName, codes: new Set() };
+          fwMap.set(pack.manifest.id, entry);
+        }
+        entry.codes.add(ctrl.code);
+      }
+    }
+  }
+
+  const out = new Map<string, FrameworkImpactRef[]>();
+  for (const [rid, fwMap] of byRule.entries()) {
+    out.set(
+      rid,
+      Array.from(fwMap.entries()).map(([frameworkId, v]) => ({
+        frameworkId,
+        shortName: v.shortName,
+        controlCodes: Array.from(v.codes),
+      })),
+    );
+  }
+  return out;
+}
+
+export interface UnifiedBaselineRequirement {
+  factKey: string;
+  label: string;
+  strictestCondition: ConditionClause;
+  currentStatus: 'PASS' | 'FAIL' | 'UNKNOWN';
+  observedValue: unknown;
+  observedSource: string | null;
+  detail: string;
+  drivingFrameworks: Array<{ frameworkId: string; shortName: string }>;
+  allFrameworks: Array<{ frameworkId: string; shortName: string }>;
+  hasDivergentThresholds: boolean;
+}
+
+export interface UnifiedStrictestBaseline {
+  selectedFrameworks: Array<{ id: string; shortName: string; name: string }>;
+  totalFacts: number;
+  passCount: number;
+  failCount: number;
+  unknownCount: number;
+  divergentCount: number;
+  readinessRate: number;
+  items: UnifiedBaselineRequirement[];
+}
+
+interface FactCandidate {
+  clause: ConditionClause;
+  frameworkId: string;
+  shortName: string;
+}
+
+const TLS_RANK: Record<string, number> = { NONE: 0, TLS_1_0: 1, TLS_1_2: 2, TLS_1_3: 3 };
+
+function synthesizeStrictestClause(factKey: string, candidates: FactCandidate[]): {
+  clause: ConditionClause;
+  drivers: FactCandidate[];
+  divergent: boolean;
+} {
+  const uniqueExprs = new Set(candidates.map((c) => `${c.clause.op}:${JSON.stringify(c.clause.value)}`));
+  const divergent = uniqueExprs.size > 1;
+
+  // 숫자형 >= / > : 최댓값이 가장 엄격
+  const gteCands = candidates.filter((c) => (c.clause.op === '>=' || c.clause.op === '>') && typeof c.clause.value === 'number');
+  if (gteCands.length > 0 && gteCands.length === candidates.length) {
+    const maxVal = Math.max(...gteCands.map((c) => Number(c.clause.value)));
+    const drivers = gteCands.filter((c) => Number(c.clause.value) === maxVal);
+    return { clause: { fact: factKey, op: drivers[0].clause.op, value: maxVal }, drivers, divergent };
+  }
+
+  // 숫자형 <= / < : 최솟값이 가장 엄격
+  const lteCands = candidates.filter((c) => (c.clause.op === '<=' || c.clause.op === '<') && typeof c.clause.value === 'number');
+  if (lteCands.length > 0 && lteCands.length === candidates.length) {
+    const minVal = Math.min(...lteCands.map((c) => Number(c.clause.value)));
+    const drivers = lteCands.filter((c) => Number(c.clause.value) === minVal);
+    return { clause: { fact: factKey, op: drivers[0].clause.op, value: minVal }, drivers, divergent };
+  }
+
+  // multi_select contains_all : 모든 인증의 요구 항목 합집합이 가장 엄격
+  const listCands = candidates.filter((c) => c.clause.op === 'contains_all' && Array.isArray(c.clause.value));
+  if (listCands.length > 0 && listCands.length === candidates.length) {
+    const union = Array.from(new Set(listCands.flatMap((c) => c.clause.value as string[]))).sort();
+    return { clause: { fact: factKey, op: 'contains_all', value: union }, drivers: listCands, divergent };
+  }
+
+  // enum in (예: TLS 버전) : 교집합 또는 가장 높은 최소 등급
+  const inCands = candidates.filter((c) => c.clause.op === 'in' && Array.isArray(c.clause.value));
+  if (inCands.length > 0 && inCands.length === candidates.length) {
+    let common = new Set<string>(inCands[0].clause.value as string[]);
+    for (let i = 1; i < inCands.length; i += 1) {
+      const next = new Set(inCands[i].clause.value as string[]);
+      common = new Set(Array.from(common).filter((v) => next.has(v)));
+    }
+    if (common.size > 0) {
+      const vals = Array.from(common);
+      const minRank = Math.min(...vals.map((v) => TLS_RANK[v] ?? 0));
+      const drivers = inCands.filter((c) => {
+        const arr = c.clause.value as string[];
+        return Math.min(...arr.map((v) => TLS_RANK[v] ?? 0)) >= minRank;
+      });
+      return { clause: { fact: factKey, op: 'in', value: vals }, drivers: drivers.length ? drivers : inCands, divergent };
+    }
+  }
+
+  // 그 외(불리언 == true 등): 첫 후보 기준
+  const trueDrivers = candidates.filter((c) => c.clause.op === '==' && c.clause.value === true);
+  if (trueDrivers.length > 0) {
+    return { clause: trueDrivers[0].clause, drivers: trueDrivers, divergent };
+  }
+  return { clause: candidates[0].clause, drivers: [candidates[0]], divergent };
+}
+
+/**
+ * 선택한 여러 인증/규제 프레임워크를 한 번에 통과하기 위한
+ * "통합 최강 기준선(Unified Strictest Baseline)"을 자동 합성하고 현재 현황과 대조한다.
+ */
+export function computeUnifiedStrictestBaseline(
+  selectedPacks: LoadedFrameworkPack[],
+  rules: EvaluationRule[],
+  posture: PostureSnapshot,
+  referenceDate = new Date(),
+): UnifiedStrictestBaseline {
+  const activeRuleMap = new Map(rules.filter((r) => r.status === 'ACTIVE').map((r) => [r.ruleId, r]));
+  const byFact = new Map<string, FactCandidate[]>();
+
+  const pushClause = (clause: ConditionClause, fwId: string, shortName: string) => {
+    const arr = byFact.get(clause.fact) ?? [];
+    arr.push({ clause, frameworkId: fwId, shortName });
+    byFact.set(clause.fact, arr);
+  };
+
+  for (const pack of selectedPacks) {
+    const fwId = pack.manifest.id;
+    const shortName = pack.manifest.shortName;
+    for (const ctrl of pack.controls) {
+      const rawCond = pack.conditions?.[ctrl.code];
+      const customConditions = rawCond ? (Array.isArray(rawCond) ? rawCond : [rawCond]) : [];
+      for (const cc of customConditions) {
+        pushClause(cc, fwId, shortName);
+      }
+
+      // 사내 내규(internal)에 자체 조건이 있으면 Crosswalk 규칙 조건은 중복 합산하지 않음
+      if (pack.manifest.category === 'internal' && customConditions.length > 0) continue;
+
+      const ruleIds = pack.crosswalk
+        ? pack.crosswalk[ctrl.code] ?? []
+        : rules.filter((r) => r.status === 'ACTIVE' && r.ismspControlCode === ctrl.code).map((r) => r.ruleId);
+
+      for (const rid of ruleIds) {
+        const rule = activeRuleMap.get(rid);
+        if (!rule) continue;
+        // 적용 조건(applicability)이 현재 기업 프로필에 해당하지 않는 규칙은 통합 기준선에서 제외
+        if (rule.applicability) {
+          const allApp = rule.applicability.all ?? [];
+          const anyApp = rule.applicability.any ?? [];
+          const appFail =
+            allApp.some((cl) => evaluateSingleCondition(cl, posture, referenceDate).status === 'FAIL') ||
+            (anyApp.length > 0 && anyApp.every((cl) => evaluateSingleCondition(cl, posture, referenceDate).status === 'FAIL'));
+          if (appFail) continue;
+        }
+        for (const cl of rule.evaluation.all ?? []) {
+          pushClause(cl, fwId, shortName);
+        }
+      }
+    }
+  }
+
+  const dedupeFws = (list: FactCandidate[]) => {
+    const map = new Map<string, { frameworkId: string; shortName: string }>();
+    for (const item of list) map.set(item.frameworkId, { frameworkId: item.frameworkId, shortName: item.shortName });
+    return Array.from(map.values());
+  };
+
+  const items: UnifiedBaselineRequirement[] = [];
+  for (const [factKey, cands] of byFact.entries()) {
+    const { clause, drivers, divergent } = synthesizeStrictestClause(factKey, cands);
+    const evalRes = evaluateSingleCondition(clause, posture, referenceDate);
+    const field = getFactField(factKey);
+    items.push({
+      factKey,
+      label: field?.label ?? factKey,
+      strictestCondition: clause,
+      currentStatus: evalRes.status,
+      observedValue: evalRes.observedValue,
+      observedSource: evalRes.observedSource,
+      detail: evalRes.detail,
+      drivingFrameworks: dedupeFws(drivers),
+      allFrameworks: dedupeFws(cands),
+      hasDivergentThresholds: divergent,
+    });
+  }
+
+  const statusOrder = { FAIL: 0, UNKNOWN: 1, PASS: 2 } as const;
+  items.sort((a, b) => {
+    if (a.hasDivergentThresholds !== b.hasDivergentThresholds) return a.hasDivergentThresholds ? -1 : 1;
+    const s = statusOrder[a.currentStatus] - statusOrder[b.currentStatus];
+    if (s !== 0) return s;
+    const f = b.allFrameworks.length - a.allFrameworks.length;
+    if (f !== 0) return f;
+    return a.factKey.localeCompare(b.factKey);
+  });
+
+  const passCount = items.filter((i) => i.currentStatus === 'PASS').length;
+  const failCount = items.filter((i) => i.currentStatus === 'FAIL').length;
+  const unknownCount = items.filter((i) => i.currentStatus === 'UNKNOWN').length;
+  const divergentCount = items.filter((i) => i.hasDivergentThresholds).length;
+  const readinessRate = items.length > 0 ? Math.round((passCount / items.length) * 1000) / 10 : 100;
+
+  return {
+    selectedFrameworks: selectedPacks.map((p) => ({
+      id: p.manifest.id,
+      shortName: p.manifest.shortName,
+      name: p.manifest.name,
+    })),
+    totalFacts: items.length,
+    passCount,
+    failCount,
+    unknownCount,
+    divergentCount,
+    readinessRate,
+    items,
+  };
 }

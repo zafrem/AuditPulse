@@ -8,6 +8,7 @@
   "description": "신용카드 결제 데이터(PAN·CHD)를 처리·저장·전송하는 기업 대상 PCI-DSS v4.0 12대 요구사항 Crosswalk 스타터 팩",
   "controlsFile": "controls.csv",
   "crosswalkFile": "crosswalk.json",
+  "conditionsFile": "conditions.json",
   "docs": {
     "guide": "docs/GUIDE.md"
   },

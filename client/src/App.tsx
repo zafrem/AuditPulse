@@ -1,20 +1,24 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   ClipboardList,
   Database,
   FileSpreadsheet,
   FileText,
+  GitBranch,
   History,
   KeyRound,
   LayoutDashboard,
   ListChecks,
   Radio,
+  RotateCcw,
   Scale,
   ShieldCheck,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
-import { api, clearApiToken, hasApiToken, setApiToken } from './api';
+import { api, clearApiToken, hasApiToken, onUnauthorized, setApiToken, UnauthorizedError } from './api';
 import { Dashboard } from './components/Dashboard';
 import { PostureForm } from './components/PostureForm';
 import { LawRulesPanel } from './components/LawRulesPanel';
@@ -23,6 +27,7 @@ import { AuditLogPanel } from './components/AuditLogPanel';
 import { InventoryPanel } from './components/InventoryPanel';
 import { ActionsAlertsPanel } from './components/ActionsAlertsPanel';
 import { PolicyMapperPanel } from './components/PolicyMapperPanel';
+import { ArchitectureIntakePanel } from './components/ArchitectureIntakePanel';
 import type {
   AgentsOverviewResponse,
   AuditLogEntry,
@@ -37,7 +42,7 @@ import type {
   SchedulerStatus,
 } from './types';
 
-type Tab = 'dashboard' | 'policy' | 'actions' | 'posture' | 'inventory' | 'agents' | 'laws' | 'audit';
+type Tab = 'dashboard' | 'policy' | 'architecture' | 'actions' | 'posture' | 'inventory' | 'agents' | 'laws' | 'audit';
 
 const TAB_META: Record<Tab, { title: string; subtitle: string }> = {
   dashboard: {
@@ -47,6 +52,10 @@ const TAB_META: Record<Tab, { title: string; subtitle: string }> = {
   policy: {
     title: '사내 보안정책 매핑 · 비교분석 (AI)',
     subtitle: '사내 정책 문서를 LLM·휴리스틱으로 정형 팩트에 매핑해 현재 환경과 대조하고 외부 인증 대비 보강점을 찾습니다',
+  },
+  architecture: {
+    title: '도메인팀 아키텍처 · 개인정보 흐름 취합',
+    subtitle: '도메인팀에 서비스 구성·개인정보 흐름·외부 수탁사를 정형 요청하고 전사 아키텍처로 취합·승인합니다',
   },
   actions: {
     title: '개선 과제 · 외부 알림',
@@ -87,14 +96,50 @@ export default function App() {
   const [proposals, setProposals] = useState<RuleDraftProposal[]>([]);
   const [agentsData, setAgentsData] = useState<AgentsOverviewResponse | null>(null);
   const [openActionCount, setOpenActionCount] = useState<number>(0);
+  const [pendingArchCount, setPendingArchCount] = useState<number>(0);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [frameworks, setFrameworks] = useState<FrameworkPackOverview[]>([]);
-  const [authInfo, setAuthInfo] = useState<{ authEnabled: boolean; actor: { name: string; role: string } } | null>(null);
+  const [authInfo, setAuthInfo] = useState<{
+    authEnabled: boolean;
+    isProduction?: boolean;
+    mockConnectorEnabled?: boolean;
+    dataResetEnabled?: boolean;
+    demoSeedEnabled?: boolean;
+    actor: { name: string; role: string };
+  } | null>(null);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authMessage, setAuthMessage] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState('');
+  const [showDataModal, setShowDataModal] = useState(false);
+  const [dataBusy, setDataBusy] = useState<'reset' | 'demo' | null>(null);
+  const [dataError, setDataError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [schemaRes, postureRes, evalRes, lawRes, schedRes, agentsRes, actionsRes, logRes, meRes, fwRes] =
+    let meRes: {
+      authEnabled: boolean;
+      isProduction?: boolean;
+      mockConnectorEnabled?: boolean;
+      dataResetEnabled?: boolean;
+      demoSeedEnabled?: boolean;
+      actor: { name: string; role: string };
+    };
+    try {
+      meRes = await api.getAuthMe();
+      setAuthInfo(meRes);
+      setAuthMessage(null);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthInfo(null);
+        setAuthMessage('유효한 API 토큰을 입력해 주세요.');
+        setShowAuthModal(true);
+        return;
+      }
+      throw err;
+    }
+
+    const canReadAudit = meRes.actor.role !== 'DOMAIN_OWNER';
+    const [schemaRes, postureRes, evalRes, lawRes, schedRes, agentsRes, actionsRes, logRes, fwRes, archRes] =
       await Promise.all([
         api.getSchema(),
         api.getPosture(),
@@ -103,9 +148,9 @@ export default function App() {
         api.getScheduler(),
         api.getAgents(),
         api.getActions(),
-        api.getAuditLogs(),
-        api.getAuthMe().catch(() => null),
+        canReadAudit ? api.getAuditLogs().catch(() => ({ logs: [] })) : Promise.resolve({ logs: [] }),
         api.getFrameworks().catch(() => ({ frameworks: [] })),
+        api.getArchitectureRequests().catch(() => null),
       ]);
     setSchema(schemaRes.fields);
     setPosture(postureRes);
@@ -120,15 +165,30 @@ export default function App() {
     setOpenActionCount(actionsRes.summary.open + actionsRes.summary.inProgress);
     setAuditLogs(logRes.logs);
     setFrameworks(fwRes.frameworks);
-    if (meRes) setAuthInfo(meRes);
+    if (archRes) {
+      setPendingArchCount(
+        archRes.aggregation.summary.requestedCount +
+          archRes.aggregation.summary.submittedCount +
+          archRes.aggregation.summary.changesRequestedCount,
+      );
+    }
+    setLoadedOnce(true);
   }, []);
 
   useEffect(() => {
-    loadAll();
+    const unsubscribe = onUnauthorized(() => {
+      setAuthInfo(null);
+      setAuthMessage('인증이 만료되었거나 토큰이 유효하지 않습니다. 다시 입력해 주세요.');
+      setShowAuthModal(true);
+    });
+    loadAll().catch(() => {});
     const id = setInterval(() => {
       loadAll().catch(() => {});
     }, 30000);
-    return () => clearInterval(id);
+    return () => {
+      unsubscribe();
+      clearInterval(id);
+    };
   }, [loadAll]);
 
   const pendingCount = proposals.filter((p) => p.status === 'PENDING').length;
@@ -137,6 +197,38 @@ export default function App() {
   ).length;
   const totalAgents = agentsData?.agents.length ?? 0;
   const meta = TAB_META[tab];
+  const canResetData =
+    authInfo?.actor.role === 'SYSTEM_ADMIN' && authInfo.dataResetEnabled !== false;
+  const canLoadDemo =
+    authInfo?.actor.role === 'SYSTEM_ADMIN' && authInfo.demoSeedEnabled !== false;
+
+  const handleResetAllData = async () => {
+    setDataBusy('reset');
+    setDataError(null);
+    try {
+      await api.resetAllData();
+      setShowDataModal(false);
+      await loadAll();
+    } catch (err) {
+      setDataError((err as Error).message);
+    } finally {
+      setDataBusy(null);
+    }
+  };
+
+  const handleLoadDemoData = async () => {
+    setDataBusy('demo');
+    setDataError(null);
+    try {
+      await api.loadDemoData();
+      setShowDataModal(false);
+      await loadAll();
+    } catch (err) {
+      setDataError((err as Error).message);
+    } finally {
+      setDataBusy(null);
+    }
+  };
 
   return (
     <div className="app-shell">
@@ -172,6 +264,16 @@ export default function App() {
                 <span className="nav-tab-left">
                   <Sparkles size={17} /> 사내 정책 매핑 (AI)
                 </span>
+              </button>
+
+              <button
+                className={`nav-tab ${tab === 'architecture' ? 'active' : ''}`}
+                onClick={() => setTab('architecture')}
+              >
+                <span className="nav-tab-left">
+                  <GitBranch size={17} /> 아키텍처 취합
+                </span>
+                {pendingArchCount > 0 && <span className="nav-badge tabular">{pendingArchCount}</span>}
               </button>
 
               <button className={`nav-tab ${tab === 'actions' ? 'active' : ''}`} onClick={() => setTab('actions')}>
@@ -273,6 +375,20 @@ export default function App() {
               <KeyRound size={14} />{' '}
               {authInfo ? `${authInfo.actor.name} (${authInfo.actor.role})` : '토큰 인증'}
             </button>
+            {canResetData && (
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                style={{ color: '#dc2626', borderColor: '#fecaca' }}
+                title="모든 운영 데이터 삭제(초기화) 또는 데모 데이터 불러오기"
+                onClick={() => {
+                  setDataError(null);
+                  setShowDataModal(true);
+                }}
+              >
+                <RotateCcw size={14} /> 데이터 초기화
+              </button>
+            )}
             {evaluation && (
               <>
                 <button
@@ -301,6 +417,10 @@ export default function App() {
               history={history}
               scheduler={scheduler}
               frameworks={frameworks}
+              loaded={loadedOnce}
+              canLoadDemo={canLoadDemo}
+              onGoToPosture={() => setTab('posture')}
+              onLoadDemo={handleLoadDemoData}
               onRunNow={async () => {
                 const run = await api.runEvaluationNow();
                 setEvaluation(run);
@@ -319,9 +439,24 @@ export default function App() {
 
           {tab === 'policy' && <PolicyMapperPanel schema={schema} onPackPublished={loadAll} />}
 
+          {tab === 'architecture' && (
+            <ArchitectureIntakePanel
+              frameworks={frameworks}
+              actorRole={authInfo?.actor.role}
+              onUpdated={loadAll}
+            />
+          )}
+
           {tab === 'actions' && <ActionsAlertsPanel onUpdated={loadAll} />}
 
-          {tab === 'posture' && <PostureForm schema={schema} posture={posture} onChanged={loadAll} />}
+          {tab === 'posture' && (
+            <PostureForm
+              schema={schema}
+              posture={posture}
+              mockConnectorEnabled={authInfo?.mockConnectorEnabled !== false}
+              onChanged={loadAll}
+            />
+          )}
 
           {tab === 'inventory' && <InventoryPanel />}
 
@@ -337,9 +472,94 @@ export default function App() {
             />
           )}
 
-          {tab === 'audit' && <AuditLogPanel logs={auditLogs} />}
+          {tab === 'audit' &&
+            (authInfo?.actor.role === 'DOMAIN_OWNER' ? (
+              <div className="card">
+                <h3 className="card-title">감사 로그 열람 권한 없음</h3>
+                <p className="text-sm text-muted">
+                  현재 역할(<code>DOMAIN_OWNER</code>)은 감사 로그 열람 권한이 없습니다. 감사 로그는{' '}
+                  <code>SYSTEM_ADMIN</code>, <code>COMPLIANCE_ADMIN</code>, <code>AUDITOR</code> 역할로 조회할 수 있습니다.
+                </p>
+              </div>
+            ) : (
+              <AuditLogPanel logs={auditLogs} />
+            ))}
         </main>
       </div>
+
+      {/* 데이터 초기화 · 데모 데이터 관리 모달 */}
+      {showDataModal && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <AlertTriangle size={18} color="#dc2626" /> 데이터 초기화 · 데모 데이터 관리
+            </h3>
+            <p className="text-sm text-muted" style={{ margin: 0 }}>
+              <strong>전체 데이터 삭제</strong>를 실행하면 아래 운영 데이터가 모두 영구 삭제되며 백지 상태로 초기화됩니다.
+            </p>
+            <ul
+              className="text-xs text-muted"
+              style={{
+                margin: '4px 0',
+                padding: '10px 14px 10px 28px',
+                background: '#fef2f2',
+                border: '1px solid #fecaca',
+                borderRadius: 8,
+                lineHeight: 1.7,
+              }}
+            >
+              <li>정형 현황 입력값 전체(미설정 상태) 및 암호화된 증적 실물 파일</li>
+              <li>평가 이력, 개선 과제(Action Items), 알림 설정 · 발송 이력</li>
+              <li>분산 에이전트(gRPC) 등록 정보 및 수집 관측 데이터</li>
+              <li>데이터 인벤토리 및 도메인팀 아키텍처 · 개인정보 흐름 취합 내역</li>
+              <li>임포트된 사내 사규 문서 및 통합 사규 팩(<code>internal-policy</code>)</li>
+              <li>법령 개정 제안, 대조 분석 보고서 및 감사 로그(해시 체인 재시작)</li>
+            </ul>
+            <p className="text-xs text-muted" style={{ margin: 0 }}>
+              ※ 기본 평가 규칙셋 및 로컬 법령 기준선(<code>laws/*.md</code>)은 유지됩니다.
+            </p>
+            {dataError && (
+              <p className="text-xs text-fail" style={{ margin: 0 }}>
+                {dataError}
+              </p>
+            )}
+            <div className="modal-actions" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                {canLoadDemo && (
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    disabled={dataBusy !== null}
+                    onClick={() => void handleLoadDemoData()}
+                  >
+                    <Database size={14} />{' '}
+                    {dataBusy === 'demo' ? '데모 적재 중...' : '데모 데이터 불러오기'}
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  disabled={dataBusy !== null}
+                  onClick={() => setShowDataModal(false)}
+                >
+                  취소
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={dataBusy !== null}
+                  onClick={() => void handleResetAllData()}
+                >
+                  <Trash2 size={14} />{' '}
+                  {dataBusy === 'reset' ? '초기화 중...' : '전체 데이터 삭제'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* API 인증 토큰 로그인/전환 모달 */}
       {showAuthModal && (
@@ -362,6 +582,11 @@ export default function App() {
                   : '미인증'}
               </strong>
             </p>
+            {authMessage && (
+              <p className="text-xs text-fail" style={{ margin: 0 }}>
+                {authMessage}
+              </p>
+            )}
             <label className="form-field-row">
               <span>Bearer API 토큰 (서버 AUDITPULSE_API_TOKENS에 등록된 값)</span>
               <input

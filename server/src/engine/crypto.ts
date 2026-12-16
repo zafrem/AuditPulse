@@ -86,3 +86,29 @@ export function decryptBuffer(encrypted: Buffer, key: Buffer): Buffer {
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
+
+const STRING_ENC_PREFIX = 'APENC1:';
+
+export function isEncryptedString(value: string): boolean {
+  return value.startsWith(STRING_ENC_PREFIX);
+}
+
+/**
+ * DB(meta_state 등)에 저장되는 민감 설정 문자열(Webhook URL 등)을 AES-256-GCM으로 암호화한다.
+ */
+export function encryptString(plaintext: string, key: Buffer): string {
+  if (!plaintext) return '';
+  const enc = encryptBuffer(Buffer.from(plaintext, 'utf-8'), key);
+  return `${STRING_ENC_PREFIX}${enc.toString('base64')}`;
+}
+
+/**
+ * encryptString으로 암호화된 문자열을 복호화한다.
+ * 기존 평문 레코드(마이그레이션 전 데이터)는 그대로 반환해 무중단 호환을 유지한다.
+ */
+export function decryptString(stored: string, key: Buffer): string {
+  if (!stored) return '';
+  if (!isEncryptedString(stored)) return stored;
+  const buf = Buffer.from(stored.slice(STRING_ENC_PREFIX.length), 'base64');
+  return decryptBuffer(buf, key).toString('utf-8');
+}

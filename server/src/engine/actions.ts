@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { AuditPulseStore } from '../db.js';
 import type { ActionItemRecord, EvaluationRun, Severity } from '../types.js';
+import type { FrameworkImpactRef } from './frameworks.js';
 
 const DEFAULT_DUE_DAYS: Record<Severity, number> = {
   CRITICAL: 7,
@@ -60,7 +61,7 @@ export function syncActionItemsFromEvaluation(
     if (needsAction) {
       if (!existing) {
         const record: ActionItemRecord = {
-          id: `act-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          id: `act-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`,
           ruleId: res.ruleId,
           ismspControlCode: res.ismspControlCode,
           domain: res.domain,
@@ -118,13 +119,28 @@ export function syncActionItemsFromEvaluation(
   return { created, reopened, autoResolved, totalActive };
 }
 
-export function sortAndSummarizeActionItems(items: ActionItemRecord[], todayIso = new Date().toISOString().slice(0, 10)) {
+export interface EnrichedActionItem extends ActionItemRecord {
+  impactedFrameworks?: FrameworkImpactRef[];
+}
+
+export function sortAndSummarizeActionItems(
+  items: ActionItemRecord[],
+  todayIso = new Date().toISOString().slice(0, 10),
+  impactMap?: Map<string, FrameworkImpactRef[]>,
+) {
   const statusRank = { OPEN: 0, IN_PROGRESS: 1, RESOLVED: 2 } as const;
-  const sorted = [...items].sort((a, b) => {
+  const enriched: EnrichedActionItem[] = items.map((item) => ({
+    ...item,
+    impactedFrameworks: impactMap ? impactMap.get(item.ruleId) ?? [] : undefined,
+  }));
+
+  const sorted = [...enriched].sort((a, b) => {
     const s = statusRank[a.status] - statusRank[b.status];
     if (s !== 0) return s;
     const sev = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
     if (sev !== 0) return sev;
+    const imp = (b.impactedFrameworks?.length ?? 0) - (a.impactedFrameworks?.length ?? 0);
+    if (imp !== 0) return imp;
     return a.dueDate.localeCompare(b.dueDate);
   });
 

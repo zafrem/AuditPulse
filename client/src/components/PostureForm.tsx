@@ -2,15 +2,21 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CloudDownload, Download, FileCode, Lock, Save, Search, Upload } from 'lucide-react';
 import { api, FactConflictError } from '../api';
 import { OVERRIDE_REASON_LABELS } from '../types';
-import type { FactConflict, FactFieldDefinition, OverrideReasonCode, PostureSnapshot } from '../types';
+import type { EvidenceRecord, FactConflict, FactFieldDefinition, OverrideReasonCode, PostureSnapshot } from '../types';
 
 interface PostureFormProps {
   schema: FactFieldDefinition[];
   posture: PostureSnapshot | null;
+  mockConnectorEnabled?: boolean;
   onChanged: () => Promise<void>;
 }
 
-export const PostureForm: React.FC<PostureFormProps> = ({ schema, posture, onChanged }) => {
+export const PostureForm: React.FC<PostureFormProps> = ({
+  schema,
+  posture,
+  mockConnectorEnabled = true,
+  onChanged,
+}) => {
   const [companyName, setCompanyName] = useState('');
   const [values, setValues] = useState<Record<string, boolean | string | number | string[] | null>>({});
   const [activeCategory, setActiveCategory] = useState<'company_profile' | 'technical' | 'administrative'>(
@@ -24,12 +30,33 @@ export const PostureForm: React.FC<PostureFormProps> = ({ schema, posture, onCha
   const [conflicts, setConflicts] = useState<FactConflict[]>([]);
   const [reasons, setReasons] = useState<Record<string, OverrideReasonCode | ''>>({});
 
-  // 증적 등록 모달 상태
+  // 증적 등록 모달 + 시계열 다중 증적 이력 상태
   const [evidenceTarget, setEvidenceTarget] = useState<FactFieldDefinition | null>(null);
   const [evDate, setEvDate] = useState(new Date().toISOString().slice(0, 10));
+  const [evPeriod, setEvPeriod] = useState(new Date().toISOString().slice(0, 7));
   const [evCycle, setEvCycle] = useState(365);
   const [evOwner, setEvOwner] = useState('보안기획팀');
   const [evFile, setEvFile] = useState<File | null>(null);
+  const [evCounts, setEvCounts] = useState<Record<string, number>>({});
+  const [evHistory, setEvHistory] = useState<EvidenceRecord[]>([]);
+
+  useEffect(() => {
+    api
+      .getEvidences()
+      .then((res) => setEvCounts(res.countsByFact))
+      .catch(() => {});
+  }, [posture?.id]);
+
+  useEffect(() => {
+    if (!evidenceTarget) {
+      setEvHistory([]);
+      return;
+    }
+    api
+      .getEvidences(evidenceTarget.key)
+      .then((res) => setEvHistory(res.items))
+      .catch(() => setEvHistory([]));
+  }, [evidenceTarget]);
 
   useEffect(() => {
     if (!posture) return;
@@ -156,6 +183,7 @@ export const PostureForm: React.FC<PostureFormProps> = ({ schema, posture, onCha
       await api.uploadEvidence({
         factKey: evidenceTarget.key,
         approvedDate: evDate,
+        periodLabel: evPeriod,
         renewalCycleDays: evCycle,
         owner: evOwner,
         documentType: 'COMPLIANCE_EVIDENCE',
@@ -163,8 +191,12 @@ export const PostureForm: React.FC<PostureFormProps> = ({ schema, posture, onCha
         fileName: evFile?.name ?? `${evidenceTarget.key}_${evDate}.pdf`,
       });
       await onChanged();
-      setMessage(`증적(${evidenceTarget.label})이 등록되고 만료일 기준이 즉시 재평가되었습니다.`);
-      setEvidenceTarget(null);
+      const refreshed = await api.getEvidences(evidenceTarget.key).catch(() => null);
+      if (refreshed) {
+        setEvHistory(refreshed.items);
+        setEvCounts((prev) => ({ ...prev, [evidenceTarget.key]: refreshed.items.filter((i) => i.reviewStatus !== 'REJECTED').length }));
+      }
+      setMessage(`증적(${evidenceTarget.label} · ${evPeriod})이 시계열 저장소에 누적 등록되고 즉시 재평가되었습니다.`);
       setEvFile(null);
     } catch (err) {
       setError((err as Error).message);
@@ -187,9 +219,11 @@ export const PostureForm: React.FC<PostureFormProps> = ({ schema, posture, onCha
           </p>
         </div>
         <div className="automation-actions">
-          <button className="btn btn-primary" onClick={handleCloudSync} disabled={busy}>
-            <CloudDownload size={15} /> AWS 커넥터 수집 (Mock)
-          </button>
+          {mockConnectorEnabled && (
+            <button className="btn btn-primary" onClick={handleCloudSync} disabled={busy}>
+              <CloudDownload size={15} /> AWS 커넥터 수집 (Mock)
+            </button>
+          )}
           <label className="btn btn-ghost-dark file-btn">
             <Upload size={15} /> JSON / YAML 업로드
             <input
@@ -456,13 +490,15 @@ export const PostureForm: React.FC<PostureFormProps> = ({ schema, posture, onCha
                               type="button"
                               className="btn btn-xs btn-outline"
                               onClick={() => {
+                                const defaultDate = ev?.approvedDate ?? new Date().toISOString().slice(0, 10);
                                 setEvidenceTarget(field);
-                                setEvDate(ev?.approvedDate ?? new Date().toISOString().slice(0, 10));
+                                setEvDate(defaultDate);
+                                setEvPeriod(new Date().toISOString().slice(0, 7));
                                 setEvCycle(ev?.renewalCycleDays ?? field.defaultRenewalDays ?? 365);
                                 setEvOwner(ev?.owner ?? '보안기획팀');
                               }}
                             >
-                              증적 등록/갱신
+                              증적 등록·이력 {(evCounts[field.key] ?? (ev ? 1 : 0)) > 0 ? `(${evCounts[field.key] ?? 1})` : ''}
                             </button>
                           </div>
                         </div>
@@ -476,58 +512,147 @@ export const PostureForm: React.FC<PostureFormProps> = ({ schema, posture, onCha
         </div>
       </div>
 
-      {/* 증적 등록 모달 */}
+      {/* 증적 등록 및 시계열 이력 모달 */}
       {evidenceTarget && (
         <div className="modal-backdrop">
-          <form className="modal-card" onSubmit={handleEvidenceSubmit}>
-            <h3>증적 메타데이터 및 파일 등록</h3>
+          <form className="modal-card" style={{ maxWidth: 640 }} onSubmit={handleEvidenceSubmit}>
+            <h3>증적 등록 및 시계열 이력 보관함</h3>
             <p className="text-sm text-muted">{evidenceTarget.label}</p>
             <div className="stack-sm">
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <label className="form-field-row">
+                  <span>승인일 (YYYY-MM-DD)</span>
+                  <input
+                    type="date"
+                    className="input-text"
+                    required
+                    value={evDate}
+                    onChange={(e) => {
+                      setEvDate(e.target.value);
+                      if (/^\d{4}-\d{2}/.test(e.target.value)) setEvPeriod(e.target.value.slice(0, 7));
+                    }}
+                  />
+                </label>
+                <label className="form-field-row">
+                  <span>이행 기간 라벨 (예: 2026-01, 2026-Q1)</span>
+                  <input
+                    type="text"
+                    className="input-text"
+                    placeholder="2026-12"
+                    value={evPeriod}
+                    onChange={(e) => setEvPeriod(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <label className="form-field-row">
+                  <span>유효기간 / 갱신주기 (일)</span>
+                  <input
+                    type="number"
+                    className="input-text"
+                    min={1}
+                    max={1825}
+                    required
+                    value={evCycle}
+                    onChange={(e) => setEvCycle(parseInt(e.target.value, 10) || 365)}
+                  />
+                </label>
+                <label className="form-field-row">
+                  <span>담당 부서/담당자</span>
+                  <input
+                    type="text"
+                    className="input-text"
+                    required
+                    value={evOwner}
+                    onChange={(e) => setEvOwner(e.target.value)}
+                  />
+                </label>
+              </div>
               <label className="form-field-row">
-                <span>승인일 (YYYY-MM-DD)</span>
-                <input
-                  type="date"
-                  className="input-text"
-                  required
-                  value={evDate}
-                  onChange={(e) => setEvDate(e.target.value)}
-                />
-              </label>
-              <label className="form-field-row">
-                <span>유효기간 / 갱신주기 (일)</span>
-                <input
-                  type="number"
-                  className="input-text"
-                  min={1}
-                  max={1825}
-                  required
-                  value={evCycle}
-                  onChange={(e) => setEvCycle(parseInt(e.target.value, 10) || 365)}
-                />
-              </label>
-              <label className="form-field-row">
-                <span>담당 부서/담당자</span>
-                <input
-                  type="text"
-                  className="input-text"
-                  required
-                  value={evOwner}
-                  onChange={(e) => setEvOwner(e.target.value)}
-                />
-              </label>
-              <label className="form-field-row">
-                <span>증적 파일 (선택 · 미첨부 시 메타데이터 증적으로 해시 기록)</span>
+                <span>증적 파일 (AES-256-GCM 암호화 · 기존 이력 유지 누적)</span>
                 <input type="file" onChange={(e) => setEvFile(e.target.files?.[0] ?? null)} />
               </label>
             </div>
             <div className="modal-actions">
               <button type="button" className="btn btn-outline" onClick={() => setEvidenceTarget(null)}>
-                취소
+                닫기
               </button>
               <button type="submit" className="btn btn-primary" disabled={busy}>
-                등록 및 즉시 재평가
+                증적 누적 등록 &amp; 재평가
               </button>
             </div>
+
+            {evHistory.length > 0 && (
+              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }} className="stack-sm">
+                <strong className="text-xs">누적 증적 이력 ({evHistory.length}건 · 모든 인증 바인더 ZIP에 자동 포함)</strong>
+                <div style={{ maxHeight: 200, overflowY: 'auto' }} className="stack-sm">
+                  {evHistory.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex-between text-xs"
+                      style={{ padding: '6px 8px', background: '#f8fafc', borderRadius: 6, gap: 8 }}
+                    >
+                      <div>
+                        <strong>{item.periodLabel ?? item.approvedDate.slice(0, 7)}</strong> · {item.fileName}{' '}
+                        <span
+                          className={`badge ${
+                            item.reviewStatus === 'REJECTED'
+                              ? 'badge-fail'
+                              : item.reviewStatus === 'PENDING'
+                                ? 'badge-warn'
+                                : 'badge-pass'
+                          }`}
+                        >
+                          {item.reviewStatus ?? 'APPROVED'}
+                        </span>
+                        <div className="text-muted">
+                          승인 {item.approvedDate} · {item.owner} · SHA256 {item.sha256.slice(0, 10)}
+                        </div>
+                      </div>
+                      <div className="btn-row" style={{ gap: 4 }}>
+                        {item.hasFile && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-outline"
+                            onClick={() => void api.downloadEvidenceById(item.id, item.fileName)}
+                          >
+                            <Download size={11} />
+                          </button>
+                        )}
+                        {item.reviewStatus !== 'APPROVED' && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-outline"
+                            onClick={async () => {
+                              await api.reviewEvidence(item.id, 'APPROVED');
+                              const next = await api.getEvidences(evidenceTarget.key);
+                              setEvHistory(next.items);
+                              await onChanged();
+                            }}
+                          >
+                            승인
+                          </button>
+                        )}
+                        {item.reviewStatus !== 'REJECTED' && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-outline"
+                            onClick={async () => {
+                              await api.reviewEvidence(item.id, 'REJECTED', '보완 필요');
+                              const next = await api.getEvidences(evidenceTarget.key);
+                              setEvHistory(next.items);
+                              await onChanged();
+                            }}
+                          >
+                            반려
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </form>
         </div>
       )}

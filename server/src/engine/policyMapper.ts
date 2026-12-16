@@ -10,6 +10,7 @@ import type {
 } from '../types.js';
 import { FRAMEWORKS_DIR } from '../paths.js';
 import { FACT_SCHEMA, getFactField } from './schema.js';
+import { evaluateSingleCondition } from './evaluator.js';
 import { askClaudeJson, llmConfigured } from './llm.js';
 import type { LoadedFrameworkPack } from './frameworks.js';
 
@@ -89,7 +90,18 @@ export const SAMPLE_INTERNAL_POLICY_TEXT = `# 사내 정보보호 기준선 정�
 11. 임직원 보안 교육: 전 임직원 연간 정보보호 교육 이수율은 95% 이상을 유지한다.
 `;
 
-const VALID_OPS = new Set<RuleOperator>(['==', '!=', '>=', '<=', '>', '<', 'in', 'contains_all']);
+const VALID_OPS = new Set<RuleOperator>([
+  '==',
+  '!=',
+  '>=',
+  '<=',
+  '>',
+  '<',
+  'in',
+  'contains_all',
+  'contains_any',
+  'date_within_days',
+]);
 
 export interface RawPolicyClause {
   clauseId: string;
@@ -98,20 +110,65 @@ export interface RawPolicyClause {
 }
 
 /**
- * 자유 형식의 사내 보안정책 텍스트/Markdown을 개별 조항 단위로 분할한다.
+ * 자유 형식의 사내 보안정책/사규 텍스트·Markdown을 개별 조항 단위로 분할한다.
+ * - `제N조`, `제N조의M` 형식의 다중 행 사규 조문을 하나의 조항 블록으로 유지한다.
+ * - 번호 목록(`1.`, `1)`) 및 글머리 기호 형식도 지원한다(문서당 최대 200조항).
  */
 export function parsePolicyClauses(policyText: string): RawPolicyClause[] {
   const lines = policyText
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('#') && !/^[-=]{3,}$/.test(l));
+    .filter((l) => l.length > 0 && !/^[-=]{3,}$/.test(l));
+
+  // 문서에 `제N조` 패턴이 2개 이상 있으면 장·절·조 구조 파서로 묶어 처리한다.
+  const articleHeaderRe = /^(?:#{1,4}\s*)?(제\s*\d+\s*조(?:의\s*\d+)?)\s*(?:\(([^)]+)\))?\s*(.*)$/;
+  const articleCount = lines.filter((l) => articleHeaderRe.test(l)).length;
 
   const out: RawPolicyClause[] = [];
-  let seq = 0;
 
+  if (articleCount >= 2) {
+    let current: { articleNo: string; title: string; parts: string[] } | null = null;
+    const flush = () => {
+      if (!current) return;
+      const body = current.parts.join(' ').trim();
+      if (body.length < 4 && !current.title) return;
+      const seq = out.length + 1;
+      const title = current.title || `${current.articleNo} ${(body || '').slice(0, 22)}${body.length > 22 ? '…' : ''}`;
+      out.push({
+        clauseId: `POL-${String(seq).padStart(2, '0')}`,
+        title: `${current.articleNo} ${title}`.replace(/\s+/g, ' ').trim().slice(0, 60),
+        text: `${current.articleNo}${current.title ? `(${current.title})` : ''} ${body}`.trim().slice(0, 1000),
+      });
+    };
+
+    for (const line of lines) {
+      if (/^#{1,3}\s*(?:제\s*\d+\s*[장절관]|부칙|목차)/.test(line)) continue;
+      if (/^#\s+/.test(line) && !articleHeaderRe.test(line)) continue;
+      const m = articleHeaderRe.exec(line);
+      if (m) {
+        flush();
+        if (out.length >= 200) {
+          current = null;
+          break;
+        }
+        current = {
+          articleNo: m[1].replace(/\s+/g, ''),
+          title: (m[2] ?? '').trim(),
+          parts: m[3]?.trim() ? [m[3].trim()] : [],
+        };
+      } else if (current) {
+        current.parts.push(line);
+      }
+    }
+    flush();
+    if (out.length > 0) return out;
+  }
+
+  let seq = 0;
   for (const line of lines) {
-    const cleaned = line.replace(/^(?:\d+[.)]\s*|[-*•]\s*|제\s*\d+\s*조\s*(?:\([^)]+\))?\s*)/, '').trim();
+    if (line.startsWith('#')) continue;
+    const cleaned = line.replace(/^(?:\d+[.)]\s*|[-*•]\s*|제\s*\d+\s*조(?:의\s*\d+)?\s*(?:\([^)]+\))?\s*)/, '').trim();
     if (cleaned.length < 4) continue;
     seq += 1;
     const colonIdx = cleaned.indexOf(':');
@@ -124,10 +181,18 @@ export function parsePolicyClauses(policyText: string): RawPolicyClause[] {
       title,
       text: cleaned,
     });
-    if (out.length >= 60) break;
+    if (out.length >= 200) break;
   }
 
   return out;
+}
+
+/** 외부 LLM 전송 전 사규 내 이메일·전화번호·내부 IPv4 주소를 마스킹한다. */
+export function redactSensitivePolicyText(text: string): string {
+  return text
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
+    .replace(/\b01[016789]-?\d{3,4}-?\d{4}\b/g, '[REDACTED_PHONE]')
+    .replace(/\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b/g, '[REDACTED_INTERNAL_IP]');
 }
 
 function extractNumber(text: string, unitPattern: RegExp): number | null {
@@ -368,6 +433,134 @@ export function mapClauseHeuristic(clause: RawPolicyClause): MappedPolicyClause 
     );
   }
 
+  // 20. CISO / CPO 지정
+  if (/ciso|cpo|정보보호\s*최고책임자|개인정보\s*보호책임자/.test(lower)) {
+    return build(
+      { fact: 'admin.ciso_cpo_designated', op: '==', value: true },
+      ['RULE-MGMT-001'],
+      'ALIGNED',
+      '정보보호 최고책임자(CISO)·개인정보 보호책임자(CPO) 지정 기준 매핑',
+    );
+  }
+
+  // 21. 내부관리계획 수립
+  if (/내부관리계획|정보보호\s*정책\s*수립/.test(lower)) {
+    return build(
+      { fact: 'admin.internal_management_plan_established', op: '==', value: true },
+      ['RULE-MGMT-002'],
+      'ALIGNED',
+      '개인정보 내부관리계획 수립 및 정기 검토 기준 매핑',
+    );
+  }
+
+  // 22. 위험평가
+  if (/위험평가|위험분석|위험관리|risk\s*assessment/.test(lower)) {
+    return build(
+      { fact: 'admin.risk_assessment_completed', op: '==', value: true },
+      ['RULE-MGMT-004'],
+      'ALIGNED',
+      '연 1회 이상 정기 위험평가 및 보호대책 수립 기준 매핑',
+    );
+  }
+
+  // 23. 침해사고 대응 · 모의훈련
+  if (/침해사고|보안사고|사고\s*대응|모의훈련|incident/.test(lower)) {
+    return build(
+      { fact: 'admin.incident_response_plan_and_drill', op: '==', value: true },
+      ['RULE-MGMT-007'],
+      'ALIGNED',
+      '침해사고 대응 절차 수립 및 정기 모의훈련 기준 매핑',
+    );
+  }
+
+  // 24. 수탁사 · 외부자 관리
+  if (/수탁사|위탁\s*관리|외부자|위탁계약/.test(lower)) {
+    return build(
+      { fact: 'privacy.vendor_management_controls', op: '==', value: true },
+      ['RULE-PRIV-005'],
+      'ALIGNED',
+      '개인정보 처리 위탁 계약 및 수탁사 관리·감독 기준 매핑',
+    );
+  }
+
+  // 25. 개인정보처리방침 공개
+  if (/개인정보\s*처리방침|privacy\s*policy/.test(lower)) {
+    return build(
+      { fact: 'privacy.policy_published_and_updated', op: '==', value: true },
+      ['RULE-PRIV-001'],
+      'ALIGNED',
+      '개인정보처리방침 공개 및 최신화 기준 매핑',
+    );
+  }
+
+  // 26. 국외 이전
+  if (/국외\s*이전|해외\s*이전|cross[\s-]*border/.test(lower)) {
+    return build(
+      { fact: 'privacy.cross_border_disclosure_completed', op: '==', value: true },
+      ['RULE-PRIV-006'],
+      'ALIGNED',
+      '개인정보 국외 이전 고지·동의 및 보호조치 기준 매핑',
+    );
+  }
+
+  // 27. 저장 암호화 / KMS
+  if (/kms|암호키\s*교체|키\s*로테이션/.test(lower)) {
+    return build(
+      { fact: 'tech.kms_key_rotation_enabled', op: '==', value: true },
+      ['RULE-TECH-015'],
+      'ALIGNED',
+      'KMS 암호화 키 자동 교체 기준 매핑',
+    );
+  }
+  if (/저장\s*암호화|볼륨\s*암호화|ebs|rds\s*암호화|at[\s-]*rest/.test(lower)) {
+    return build(
+      { fact: 'tech.cloud_volumes_encrypted', op: '==', value: true },
+      ['RULE-TECH-014'],
+      'ALIGNED',
+      '클라우드 스토리지·DB 저장 데이터 암호화 기준 매핑',
+    );
+  }
+
+  // 28. 시각 동기화 (NTP)
+  if (/ntp|시각\s*동기화|표준시각/.test(lower)) {
+    return build(
+      { fact: 'tech.time_sync_enabled', op: '==', value: true },
+      ['RULE-TECH-020'],
+      'ALIGNED',
+      '로그 무결성을 위한 표준시각(NTP) 동기화 기준 매핑',
+    );
+  }
+
+  // 29. 미사용 계정/자격증명 차단
+  if (/미사용\s*계정|휴면\s*계정|장기\s*미사용|unused\s*credential/.test(lower)) {
+    const days = extractNumber(t, /(\d+)\s*(?:일|days?)/i) ?? 90;
+    const strictness: PolicyStrictness = days < 90 ? 'STRICTER' : days === 90 ? 'ALIGNED' : 'WEAKER';
+    return build(
+      { fact: 'tech.unused_credential_max_days', op: '<=', value: days },
+      ['RULE-TECH-016'],
+      strictness,
+      `미사용 자격증명 ${days}일 이내 비활성화 기준 매핑`,
+    );
+  }
+
+  // 30. 변경관리 / 개발·운영 분리
+  if (/변경관리|배포\s*승인|change\s*management/.test(lower)) {
+    return build(
+      { fact: 'dev.change_management_approval_enforced', op: '==', value: true },
+      ['RULE-ISMSP-044'],
+      'ALIGNED',
+      '운영 시스템 배포 변경관리 승인 절차 매핑',
+    );
+  }
+  if (/개발\s*[·/]?\s*운영\s*분리|테스트\s*데이터|실데이터/.test(lower)) {
+    return build(
+      { fact: 'dev.dev_prod_separated_and_no_real_pii', op: '==', value: true },
+      ['RULE-ISMSP-042'],
+      'ALIGNED',
+      '개발·테스트·운영 환경 분리 및 테스트 실데이터 사용 금지 매핑',
+    );
+  }
+
   return {
     ...clause,
     mappedBy: 'UNMAPPED',
@@ -378,7 +571,7 @@ export function mapClauseHeuristic(clause: RawPolicyClause): MappedPolicyClause 
   };
 }
 
-function sanitizeCondition(raw: unknown): ConditionClause | null {
+export function sanitizeCondition(raw: unknown): ConditionClause | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const fact = typeof obj.fact === 'string' ? obj.fact.trim() : '';
@@ -393,7 +586,18 @@ function sanitizeCondition(raw: unknown): ConditionClause | null {
   }
   if (field.type === 'integer' || field.type === 'number') {
     if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+    if (op === 'in' || op === 'contains_all' || op === 'contains_any' || op === 'date_within_days') return null;
     return { fact, op, value: val };
+  }
+  if (field.type === 'date') {
+    if (op === 'date_within_days') {
+      if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return null;
+      return { fact, op: 'date_within_days', value: val };
+    }
+    if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val)) {
+      return { fact, op: op === '!=' ? '!=' : '==', value: val };
+    }
+    return null;
   }
   if (field.type === 'enum') {
     const allowed = new Set((field.options ?? []).map((o) => o.value));
@@ -410,11 +614,79 @@ function sanitizeCondition(raw: unknown): ConditionClause | null {
     const allowed = new Set((field.options ?? []).map((o) => o.value));
     if (Array.isArray(val)) {
       const filtered = val.filter((v): v is string => typeof v === 'string' && allowed.has(v));
-      return filtered.length > 0 ? { fact, op: 'contains_all', value: filtered } : null;
+      const safeOp = op === 'contains_any' ? 'contains_any' : 'contains_all';
+      return filtered.length > 0 ? { fact, op: safeOp, value: filtered } : null;
     }
     return null;
   }
   return null;
+}
+
+/**
+ * 담당자가 수동 편집해 제출한 사내 보안정책 조항 목록을 스키마·활성 규칙 기준으로 검증·정규화한다.
+ */
+export function sanitizePolicyClauses(
+  rawClauses: unknown[],
+  validRuleIds: Set<string>,
+): { clauses: MappedPolicyClause[]; errors: string[] } {
+  const clauses: MappedPolicyClause[] = [];
+  const errors: string[] = [];
+
+  for (let i = 0; i < rawClauses.length; i += 1) {
+    const raw = rawClauses[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      errors.push(`clauses[${i}]: 객체 형식이어야 합니다.`);
+      continue;
+    }
+    const obj = raw as Record<string, unknown>;
+    const clauseId =
+      typeof obj.clauseId === 'string' && obj.clauseId.trim()
+        ? obj.clauseId.trim().slice(0, 32)
+        : `POL-${String(i + 1).padStart(2, '0')}`;
+    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, 120) : clauseId;
+    const text = typeof obj.text === 'string' ? obj.text.trim().slice(0, 1000) : title;
+
+    let condition: ConditionClause | null = null;
+    if (obj.condition !== null && obj.condition !== undefined) {
+      const sanitized = sanitizeCondition(obj.condition);
+      if (!sanitized) {
+        errors.push(`${clauseId}: 유효하지 않은 정형 조건(fact/op/value)입니다.`);
+        continue;
+      }
+      condition = sanitized;
+    }
+
+    const matchedRuleIds = Array.isArray(obj.matchedRuleIds)
+      ? Array.from(new Set(obj.matchedRuleIds.map((x) => String(x)).filter((id) => validRuleIds.has(id))))
+      : [];
+
+    const rawStrict = String(obj.strictness ?? 'CUSTOM').toUpperCase();
+    const strictness: PolicyStrictness =
+      rawStrict === 'STRICTER' || rawStrict === 'ALIGNED' || rawStrict === 'WEAKER' ? rawStrict : 'CUSTOM';
+
+    const rawMappedBy = String(obj.mappedBy ?? 'UNMAPPED');
+    const mappedBy: MappedPolicyClause['mappedBy'] =
+      rawMappedBy === 'CLAUDE_LLM' || rawMappedBy === 'HEURISTIC' || rawMappedBy === 'MANUAL'
+        ? rawMappedBy
+        : condition || matchedRuleIds.length > 0
+          ? 'MANUAL'
+          : 'UNMAPPED';
+
+    const rationale = typeof obj.rationale === 'string' ? obj.rationale.trim().slice(0, 300) : '';
+
+    clauses.push({
+      clauseId,
+      title,
+      text,
+      mappedBy,
+      condition,
+      matchedRuleIds,
+      strictness,
+      rationale,
+    });
+  }
+
+  return { clauses, errors };
 }
 
 /**
@@ -457,8 +729,14 @@ export async function mapInternalPolicyClauses(
       '{"mappings":[{"clauseId":"POL-01","condition":{"fact":"...","op":"==|>=|<=|in|contains_all","value":true},"matchedRuleIds":["RULE-..."],"strictness":"STRICTER|ALIGNED|WEAKER|CUSTOM","rationale":"한 줄 근거"}]}',
     ].join('\n');
 
+    const redactedClauses = rawClauses.map((c) => ({
+      ...c,
+      title: redactSensitivePolicyText(c.title),
+      text: redactSensitivePolicyText(c.text),
+    }));
+
     const userPrompt = JSON.stringify({
-      clauses: rawClauses,
+      clauses: redactedClauses,
       schema: schemaSummary,
       rules: ruleSummary,
     });
@@ -516,58 +794,29 @@ export async function mapInternalPolicyClauses(
 function evaluateConditionDeterministic(
   cond: ConditionClause,
   posture: PostureSnapshot,
+  referenceDate = new Date(),
 ): { status: EvaluationStatus; observedValue: unknown; observedSource: string | null; reason: string } {
-  const entry = posture.facts[cond.fact];
-  const observed = entry?.value ?? null;
-  const source = entry?.source ?? null;
-
-  if (observed === null || observed === undefined) {
+  const res = evaluateSingleCondition(cond, posture, referenceDate);
+  if (res.status === 'UNKNOWN') {
     return {
       status: 'UNKNOWN',
-      observedValue: null,
-      observedSource: source,
-      reason: `팩트 ${cond.fact} 값이 아직 수집·입력되지 않았습니다.`,
+      observedValue: res.observedValue,
+      observedSource: res.observedSource,
+      reason:
+        res.observedValue === null || res.observedValue === undefined
+          ? `팩트 ${cond.fact} 값이 아직 수집·입력되지 않았습니다.`
+          : `판정 불가 (${res.detail})`,
     };
   }
 
-  let passed = false;
-  switch (cond.op) {
-    case '==':
-      passed = observed === cond.value;
-      break;
-    case '!=':
-      passed = observed !== cond.value;
-      break;
-    case '>=':
-      passed = typeof observed === 'number' && typeof cond.value === 'number' && observed >= cond.value;
-      break;
-    case '<=':
-      passed = typeof observed === 'number' && typeof cond.value === 'number' && observed <= cond.value;
-      break;
-    case '>':
-      passed = typeof observed === 'number' && typeof cond.value === 'number' && observed > cond.value;
-      break;
-    case '<':
-      passed = typeof observed === 'number' && typeof cond.value === 'number' && observed < cond.value;
-      break;
-    case 'in':
-      passed = Array.isArray(cond.value) && cond.value.includes(String(observed));
-      break;
-    case 'contains_all':
-      passed =
-        Array.isArray(observed) &&
-        Array.isArray(cond.value) &&
-        cond.value.every((v) => observed.includes(v));
-      break;
-  }
-
   return {
-    status: passed ? 'PASS' : 'FAIL',
-    observedValue: observed,
-    observedSource: source,
-    reason: passed
-      ? `사내 정책 기준 충족 (${cond.fact} = ${JSON.stringify(observed)}, 기준 ${cond.op} ${JSON.stringify(cond.value)})`
-      : `사내 정책 기준 미충족 (현재 ${cond.fact} = ${JSON.stringify(observed)}, 요구 ${cond.op} ${JSON.stringify(cond.value)})`,
+    status: res.status,
+    observedValue: res.observedValue,
+    observedSource: res.observedSource,
+    reason:
+      res.status === 'PASS'
+        ? `사내 정책 기준 충족 (${cond.fact} = ${JSON.stringify(res.observedValue)}, 기준 ${cond.op} ${JSON.stringify(cond.value)})`
+        : `사내 정책 기준 미충족 (현재 ${cond.fact} = ${JSON.stringify(res.observedValue)}, 요구 ${cond.op} ${JSON.stringify(cond.value)})`,
   };
 }
 
@@ -584,7 +833,9 @@ export function evaluateMappedPolicy(input: {
   latestRun: EvaluationRun;
   rules: EvaluationRule[];
   frameworkPacks: LoadedFrameworkPack[];
+  referenceDate?: Date;
 }): PolicyMappingAnalysis {
+  const referenceDate = input.referenceDate ?? new Date();
   const ruleMap = new Map(input.rules.map((r) => [r.ruleId, r]));
   const evalResultMap = new Map(input.latestRun.results.map((r) => [r.ruleId, r]));
   const externalPacks = input.frameworkPacks.filter((p) => p.manifest.id !== 'internal-policy');
@@ -621,7 +872,7 @@ export function evaluateMappedPolicy(input: {
     }
 
     if (clause.condition) {
-      const det = evaluateConditionDeterministic(clause.condition, input.posture);
+      const det = evaluateConditionDeterministic(clause.condition, input.posture, referenceDate);
       return {
         ...clause,
         status: det.status,
@@ -637,13 +888,19 @@ export function evaluateMappedPolicy(input: {
         .map((id) => evalResultMap.get(id))
         .filter((x): x is NonNullable<typeof x> => Boolean(x));
       if (linked.length > 0) {
-        const worst = linked.some((l) => l.status === 'FAIL')
-          ? 'FAIL'
-          : linked.some((l) => l.status === 'UNKNOWN')
-            ? 'UNKNOWN'
-            : linked.some((l) => l.status === 'WARN' || l.status === 'PARTIAL')
-              ? 'WARN'
-              : 'PASS';
+        const nonNa = linked.filter((l) => l.status !== 'N/A');
+        const worst: EvaluationStatus =
+          nonNa.length === 0
+            ? 'N/A'
+            : nonNa.some((l) => l.status === 'FAIL')
+              ? 'FAIL'
+              : nonNa.some((l) => l.status === 'UNKNOWN')
+                ? 'UNKNOWN'
+                : nonNa.some((l) => l.status === 'PARTIAL')
+                  ? 'PARTIAL'
+                  : nonNa.some((l) => l.status === 'WARN')
+                    ? 'WARN'
+                    : 'PASS';
         return {
           ...clause,
           status: worst,
@@ -702,11 +959,20 @@ export function evaluateMappedPolicy(input: {
     }));
 
   const passCount = evaluatedClauses.filter((c) => c.status === 'PASS').length;
-  const failCount = evaluatedClauses.filter((c) => c.status === 'FAIL' || c.status === 'PARTIAL' || c.status === 'WARN').length;
+  const warnCount = evaluatedClauses.filter((c) => c.status === 'WARN').length;
+  const naCount = evaluatedClauses.filter((c) => c.status === 'N/A').length;
+  const failCount = evaluatedClauses.filter((c) => c.status === 'FAIL' || c.status === 'PARTIAL').length;
   const unknownCount = evaluatedClauses.filter((c) => c.status === 'UNKNOWN').length;
   const unmappedCount = evaluatedClauses.filter((c) => c.status === 'UNMAPPED').length;
   const mappedClauses = evaluatedClauses.length - unmappedCount;
-  const complianceRate = mappedClauses > 0 ? Math.round((passCount / mappedClauses) * 1000) / 10 : 0;
+  const applicableClauses = mappedClauses - naCount;
+  // evaluator.ts 및 frameworks.ts와 동일한 산식: WARN은 현재 충족(만료 임박 경고), N/A는 분모 제외
+  const complianceRate =
+    applicableClauses > 0
+      ? Math.round(((passCount + warnCount) / applicableClauses) * 1000) / 10
+      : mappedClauses > 0
+        ? 100
+        : 0;
 
   // 미사용 경고 방지
   void ruleMap;
@@ -755,11 +1021,13 @@ export function publishInternalPolicyFrameworkPack(
     description: '사내 보안정책 문서를 AuditPulse 정형 팩트·규칙과 매핑해 생성한 내부 기준선 팩',
     controlsFile: 'controls.csv',
     crosswalkFile: 'crosswalk.json',
+    conditionsFile: 'conditions.json',
     domains: ['사내 보안정책 기준선'],
   };
 
   const csvLines = ['code,name,domain'];
   const crosswalk: Record<string, string[]> = {};
+  const conditions: Record<string, ConditionClause> = {};
   let mappedRuleCount = 0;
 
   for (const c of analysis.clauses) {
@@ -769,11 +1037,15 @@ export function publishInternalPolicyFrameworkPack(
       crosswalk[c.clauseId] = Array.from(new Set(c.matchedRuleIds));
       mappedRuleCount += crosswalk[c.clauseId].length;
     }
+    if (c.condition) {
+      conditions[c.clauseId] = c.condition;
+    }
   }
 
   fs.writeFileSync(path.join(packDir, 'framework.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf-8');
   fs.writeFileSync(path.join(packDir, 'controls.csv'), csvLines.join('\n') + '\n', 'utf-8');
   fs.writeFileSync(path.join(packDir, 'crosswalk.json'), JSON.stringify(crosswalk, null, 2) + '\n', 'utf-8');
+  fs.writeFileSync(path.join(packDir, 'conditions.json'), JSON.stringify(conditions, null, 2) + '\n', 'utf-8');
 
   return { packDir, controlCount: analysis.clauses.length, mappedRuleCount };
 }

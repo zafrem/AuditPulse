@@ -23,14 +23,15 @@
 | **ISO/IEC 27001:2022** | [frameworks/iso27001/](frameworks/iso27001/) | [ISO 27001 기초 가이드](frameworks/iso27001/docs/GUIDE.md) | [Annex A 핵심 25개](frameworks/iso27001/controls.csv) · [Crosswalk](frameworks/iso27001/crosswalk.json) |
 | **SOC 2 Type II** | [frameworks/soc2/](frameworks/soc2/) | [SOC 2 기초 가이드](frameworks/soc2/docs/GUIDE.md) | [TSC 핵심 18개](frameworks/soc2/controls.csv) · [Crosswalk](frameworks/soc2/crosswalk.json) |
 | **CSAP** *(공공 클라우드)* | [frameworks/csap/](frameworks/csap/) | [CSAP 기초 가이드](frameworks/csap/docs/GUIDE.md) | [관리·기술·공공 18개](frameworks/csap/controls.csv) · [Crosswalk](frameworks/csap/crosswalk.json) |
-| **금융권 전자금융감독규정** | [frameworks/efsr/](frameworks/efsr/) | [전자금융규정 기초 가이드](frameworks/efsr/docs/GUIDE.md) | [핵심 의무 20개](frameworks/efsr/controls.csv) · [Crosswalk](frameworks/efsr/crosswalk.json) |
-| **PCI-DSS v4.0** *(카드 결제)* | [frameworks/pci-dss/](frameworks/pci-dss/) | [PCI-DSS 기초 가이드](frameworks/pci-dss/docs/GUIDE.md) | [12대 요구사항](frameworks/pci-dss/controls.csv) · [Crosswalk](frameworks/pci-dss/crosswalk.json) |
+| **금융권 전자금융감독규정** | [frameworks/efsr/](frameworks/efsr/) | [전자금융규정 기초 가이드](frameworks/efsr/docs/GUIDE.md) | [핵심 의무 20개](frameworks/efsr/controls.csv) · [Crosswalk](frameworks/efsr/crosswalk.json) · [강화 조건](frameworks/efsr/conditions.json) |
+| **PCI-DSS v4.0** *(카드 결제)* | [frameworks/pci-dss/](frameworks/pci-dss/) | [PCI-DSS 기초 가이드](frameworks/pci-dss/docs/GUIDE.md) | [12대 요구사항](frameworks/pci-dss/controls.csv) · [Crosswalk](frameworks/pci-dss/crosswalk.json) · [강화 조건](frameworks/pci-dss/conditions.json) |
 
 ### 플랫폼 설계 · 연동 · 운영 문서
 
 | 문서 | 대상 / 목적 |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 내부 데이터 흐름, 리포트 카탈로그, 모듈 구성, SI 커스터마이징 가이드 |
+| [docs/ISMSP-IMPACT-ASSESSMENT.md](docs/ISMSP-IMPACT-ASSESSMENT.md) | **ISMS-P · 멀티 인증 업무 개선 효과 분석 (Rev 3.0)** — 자동화 실측, 교차 재사용률, 과적합 점검 및 범용 고도화 방향 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | SRS 대비 구현 현황(Traceability Matrix), 통제 커버리지, 추가 구현 백로그 |
 | [docs/SRS.md](docs/SRS.md) | 소프트웨어 요구사항 명세서 (초기 v0.2 설계 기준선) |
 | [docs/CASE-STUDY.md](docs/CASE-STUDY.md) | 설계 원칙, 컨설팅·도입·인계 절차, 운영 체크리스트 |
@@ -43,15 +44,20 @@
 ## 주요 기능
 
 - **결정론적 상시 자동 분석**: 3값 논리(`PASS / WARN / PARTIAL / FAIL / N/A / UNKNOWN`) 규칙 엔진, 현황 변경 즉시 재평가 + 설정 주기 자동 평가, 출처 우선순위(자동값 > 수동값) 및 신선도 검증
-- **플러그인형 멀티 프레임워크 (Collect Once, Comply Many)**: [frameworks/isms-p/controls.csv](frameworks/isms-p/controls.csv) ISMS-P 101개 공식 기준(105개 규칙, 100% 매핑)을 메인으로 기본 내장하고, **ISO/IEC 27001:2022 · SOC 2 Type II · CSAP · 금융권 전자금융감독규정 · PCI-DSS v4.0** 5종 Crosswalk 팩(`GET /api/v1/frameworks`)으로 동일 수집 데이터에서 6대 인증·규제 준수율과 리포트를 동시 산출. `frameworks/<id>/` 폴더만 추가하면 사내 내규·기타 규제 확장 가능
-- **사내 보안정책 매핑 · 비교분석 (AI + 결정론적 대조)**: 사내 보안지침 텍스트/Markdown을 붙여넣으면 Claude LLM(또는 로컬 휴리스틱 폴백)이 정형 팩트·임계치로 매핑해 현재 환경과 결정론적으로 대조하고, 외부 인증 대비 누락된 고위험 통제 보강 추천 및 `frameworks/internal-policy/` 팩 원클릭 등록 지원
+- **플러그인형 멀티 프레임워크 (Collect Once, Comply Many)**: [frameworks/isms-p/controls.csv](frameworks/isms-p/controls.csv) ISMS-P 101개 공식 기준(105개 규칙, 100% 매핑)을 메인으로 기본 내장하고, **ISO/IEC 27001:2022 · SOC 2 Type II · CSAP · 금융권 전자금융감독규정 · PCI-DSS v4.0** 5종 팩(`GET /api/v1/frameworks`)으로 6대 인증·규제를 동시 평가.
+  - **프레임워크별 강화 임계치(`conditions.json`) 분리**: PCI-DSS(비밀번호 ≥ 12자·취약점 ≤ 90일), 전자금융규정(로그 ≥ 1,825일·취약점 ≤ 180일) 등 ISMS-P와 다른 기준을 개별 평가해 거짓 충족 방지
+  - **통합 최강 기준선(`GET /api/v1/frameworks/baseline`) & 상세 드릴다운**: 선택한 인증 조합을 한 번에 통과하기 위한 팩트별 최강 기준 자동 합성, 대시보드 카드 클릭으로 통제별 상세 판정표 조회
+  - **개선과제 멀티 인증 동시 영향도**: `action_items`에 동시 영향을 받는 모든 인증·통제코드 배지 표시 및 고영향 항목 우선 정렬
+- **다중 사규 임포트 · 충돌/부족 LLM 심층 분석**: 여러 권의 사규(`.docx · .md · .txt · .html` 일괄 업로드 또는 텍스트 입력)를 임포트하면, **Claude LLM**이 사규 간 책임·절차·예외 충돌, 추상적·모호한 표현(&ldquo;적절한 조치&rdquo; 등), 법령·인증 대비 누락 사항을 의미 단위로 분석해 구체적 개정 문구를 제안(전송 전 이메일·전화번호·내부 IP 자동 마스킹). 정형 수치 충돌·법령 미달·구법령 인용 탐지 및 `frameworks/internal-policy/` 통합 기준선 팩 원클릭 등록 지원
+- **도메인팀 아키텍처 · 개인정보 흐름 요청 및 전사 취합**: 에이전트가 추론할 수 없는 서비스 인증 범위·개인정보 처리 목적·법적 근거·외부 수탁사·국외이전·CIA 등급을 도메인팀에 정형 요청 → 도메인팀(`DOMAIN_OWNER`) 제출 → 보안팀 승인(인벤토리 자동 반영) → 전사 통합 대장·리스크 알림·Mermaid 아키텍처/데이터 흐름도·Markdown 보고서 자동 생성
+- **시계열 다중 증적 저장소 & 범용 증적 바인더 ZIP**: 항목별 기간(`periodLabel`) 다중 증적을 덮어쓰지 않고 누적 보관하며 2단계 검토(승인/반려)와 **AES-256-GCM** 암호화·SHA-256 무결성 검증을 적용. 모든 프레임워크 공용으로 통제코드별 폴더링된 복호화 증적 + 색인 리포트 + SHA-256 매니페스트 **ZIP 바인더**(`GET /api/v1/frameworks/:id/binder.zip`) 원클릭 추출
 - **3단계 유연한 자동 수집 아키텍처**: [proto/auditpulse_agent.proto](proto/auditpulse_agent.proto) 기반 gRPC Agent Manager(`50051`) + 보수적 집계(Worst-Case Aggregation)
   1. **직접 수집 에이전트**: Cloud(AWS), Host(Linux), DB·IdP(PostgreSQL·Okta·Entra ID·팩트 파일)
   2. **DataHub 통합 수집기**: Splunk · Snowflake · 범용 HTTP JSON에서 선언형 YAML 쿼리 팩으로 집계 결과만 수집
   3. **초경량 로그 수신기(Webhook)**: SIEM/Data Lake 없이 EDR·MDM·VPN·패치·SCM 이벤트를 `POST /events`로 수신해 요약 보고
 - **법령 파이프라인 & HITL 승인**: `laws/*.md` 및 국가법령정보센터 Open API(`LAW_API_OC`) 조문 수집 → 스냅샷·조문 Diff → 영향 규칙 식별 → AI 초안(선택) → Dry-Run → 관리자 승인
-- **보안 · 감사 · 알림**: 역할 기반 인증(RBAC), 감사 로그 SQLite + 해시체인 JSONL 내보내기 및 변조 검증, 증적 파일 **AES-256-GCM** 암호화 저장 및 SHA-256 검증 다운로드, Slack/Webhook 실시간 알림
-- **멀티포맷 리포트 & 출처 요약**: 진단 리포트(PDF·Excel·CSV·JSON·MD), 심사 제출 패키지(3시트 Excel·MD), **상시 점검 운영 리포트**(기간 추이·상태 이탈 Drift·개선과제 지연·증적 만료 캘린더·에이전트 가동성, 4시트 Excel·MD·JSON), 법령 점검 체크리스트, AI 법령 대조 분석 — 모든 리포트에 평가 입력·결과 해시 및 기준 버전 출처 포함
+- **보안 · 감사 · 알림**: 역할 기반 인증(RBAC), 감사 로그 SQLite + 해시체인 JSONL 내보내기 및 변조 검증, DB 내 Webhook URL AES-256-GCM 암호화 저장 및 SSRF 차단, 운영 환경 Mock 커넥터 차단, Slack/Webhook 실시간 알림
+- **멀티포맷 리포트 & 출처 요약**: 진단 리포트(PDF·Excel·CSV·JSON·MD), 심사 제출 패키지(3시트 Excel·MD), 프레임워크별 증적 바인더(ZIP), **상시 점검 운영 리포트**(기간 추이·상태 이탈 Drift·개선과제 지연·증적 만료 캘린더·에이전트 가동성, 4시트 Excel·MD·JSON), 전사 아키텍처·다중 사규 통합 분석 보고서, 법령 점검 체크리스트 — 모든 리포트에 평가 입력·결과 해시 및 기준 버전 출처 포함
 
 ---
 
@@ -82,6 +88,10 @@ npm install
 # 2. 빌드 및 서버 실행 (HTTP http://localhost:4000 + gRPC 0.0.0.0:50051 동시 기동)
 npm run build
 npm start
+
+# (선택) 가상 데모 데이터셋 적재 (아크메 핀테크 Demo: 증적·에이전트·사규·아키텍처 일괄 시드)
+# 웹 UI 우측 상단 [데이터 초기화] 모달에서도 원클릭으로 데모 적재 및 전체 데이터 삭제(초기화) 가능
+npm run seed:demo
 
 # 3. (별도 터미널) 수집 에이전트 실행 — 회사 환경에 맞게 선택
 npm run agents:once                                                             # 시연용 데모 1회 수집
@@ -123,8 +133,11 @@ npm test
 - **법령 점검 템플릿 (공용) & 체크리스트**: `templates/<lawId>.draft|approved.json`은 회사 무관 공통 체크포인트를 관리하며, `GET /api/v1/checklist`는 승인본에 규칙 엔진 판정을 채워 LLM 호출 없이 생성합니다.
 - **법령·현황 대조 분석 (Claude API, 선택)**: `ANTHROPIC_API_KEY`는 `.env`로만 받으며 UI/API에 노출되지 않습니다. `GET/PUT /api/v1/settings/llm`에서 `allowCompanyData`를 켠 경우에만 익명 설정값·판정 결과를 전송하며(회사명·증적·PII 제외), 최종 판정은 항상 규칙 엔진입니다.
 - **감사 로그 해시체인 & 출처 요약**: 감사 로그는 SQLite와 `<data>/logs/audit.jsonl`(`AUDIT_LOG_EXPORT=file`)에 해시체인으로 기록되며 `GET /api/v1/audit-logs/verify`(UI 검증 버튼 포함)로 위변조를 탐지합니다. 401/403 인증·권한 실패도 감사 로그에 기록됩니다.
+- **다중 사규 임포트 · LLM 심층 분석**: `POST /api/v1/policy-mapper/documents/import`로 `.docx/.md/.txt/.html` 사규를 일괄 임포트하고, `POST /api/v1/policy-mapper/portfolio/llm-review`로 사규 간 의미 충돌·모호 표현·누락 조항을 Claude LLM으로 검토합니다(`allowCompanyData` 활성화 필요, 전송 전 민감정보 마스킹).
+- **도메인팀 아키텍처 취합**: `POST /api/v1/architecture/requests`로 도메인팀에 요청을 발행하고, `DOMAIN_OWNER`가 `/submit`으로 제출한 서비스 구성·개인정보 흐름·수탁사 현황을 보안팀이 `/review`로 승인해 전사 Mermaid 흐름도 및 보고서(`/api/v1/architecture/report`)로 취합합니다.
+- **시계열 증적 & 프레임워크 바인더 ZIP**: `GET /api/v1/evidences`로 기간별 누적 증적 이력과 2단계 승인(`/review`)을 관리하며, `GET /api/v1/frameworks/:id/binder.zip`으로 모든 내장 프레임워크별 통제 폴더링 증적 ZIP을 추출합니다.
 - **데이터 인벤토리 & 연동 추천**: 운영 시스템을 등록하면 `GET /api/v1/inventory/recommendations`가 `UNKNOWN` 규칙 해소를 위한 수집기 연동 우선순위와 실행 명령을 추천합니다.
-- **통제항목 커버리지 & 개선 과제**: `GET /api/v1/coverage`가 `frameworks/isms-p/controls.csv` 101개 기준 대비 규칙 연결률을 보고하며, `GET /api/v1/frameworks`로 모든 내장 프레임워크 준수 현황을 조회합니다. `action_items`(`/api/v1/actions`)가 미충족·만료 임박 항목의 담당자·기한·해소를 자동 추적합니다.
+- **통제항목 커버리지 & 개선 과제**: `GET /api/v1/coverage`가 `frameworks/isms-p/controls.csv` 101개 기준 대비 규칙 연결률을 보고하며, `GET /api/v1/frameworks` 및 `GET /api/v1/frameworks/baseline`으로 모든 내장 프레임워크 준수 현황과 통합 최강 기준선을 조회합니다. `action_items`(`/api/v1/actions`)가 미충족·만료 임박 항목의 담당자·기한·멀티 인증 동시 영향도·해소를 자동 추적합니다.
 
 ---
 
@@ -136,7 +149,7 @@ npm test
 | --- | --- | --- |
 | **서버 · 인증** | `PORT`, `AUDITPULSE_API_TOKENS`, `CORS_ORIGINS` | HTTP 포트(기본 `4000`), RBAC 토큰(`이름:ROLE:토큰`, 운영 필수), 허용 출처 |
 | **gRPC · 에이전트** | `AGENT_ENROLLMENT_TOKEN`, `GRPC_TLS_CERT/KEY/CA`, `AGENT_TLS_*` | 에이전트 등록 토큰(운영 시 기본값 금지) 및 gRPC TLS/mTLS |
-| **평가 · 감사 · 암호화** | `CONTINUOUS_INTERVAL_SECONDS`, `AUDIT_LOG_EXPORT`, `EVIDENCE_ENCRYPTION_KEY` | 상시 평가 주기(기본 `300`초), 감사 로그 JSONL 내보내기, 증적 AES-256-GCM 키 |
+| **평가 · 감사 · 암호화** | `CONTINUOUS_INTERVAL_SECONDS`, `AUDIT_LOG_EXPORT`, `EVIDENCE_ENCRYPTION_KEY` | 상시 평가 주기(기본 `300`초), 감사 로그 JSONL 내보내기, 증적·Webhook URL AES-256-GCM 키 |
 | **법령 · AI (선택)** | `LAW_API_OC`, `LAW_SYNC_INTERVAL_HOURS`, `ANTHROPIC_API_KEY`, `LAW_LLM_MODEL` | 국가법령정보센터 Open API 키, 법령 동기화 주기(기본 `24`h), Claude API 키 및 모델 |
-| **알림 (선택)** | `ALERT_WEBHOOK_URL`, `ALERT_CHANNEL_TYPE` | Slack/Generic Webhook 실시간 알림(미설정 시 DRY_RUN 테스트 가능) |
+| **알림 (선택)** | `ALERT_WEBHOOK_URL`, `ALERT_CHANNEL_TYPE`, `ALLOW_PRIVATE_WEBHOOK_URL` | Slack/Generic Webhook 실시간 알림(SSRF 기본 차단, 사내 릴레이 허용 시 `ALLOW_PRIVATE_WEBHOOK_URL=true`) |
 | **DataHub / 수신기** | `AGENT_DATAHUB_QUERY_PACK`, `SNOWFLAKE_*`, `SPLUNK_*`, `DATAHUB_HTTP_*`, `AGENT_RECEIVER_*` | 선언형 YAML 쿼리 팩 경로, DataHub 인증 정보, 초경량 Webhook 수신 포트·토큰 |

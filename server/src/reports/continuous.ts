@@ -159,6 +159,19 @@ const STATUS_RANK: Record<EvaluationStatus, number> = {
   FAIL: 0,
 };
 
+function normalizeHealthState(state: string): 'ONLINE' | 'DEGRADED' | 'OFFLINE' | 'OTHER' {
+  const s = (state || '').toUpperCase();
+  if (s === 'ONLINE' || s === 'AGENT_HEALTH_STATE_ONLINE') return 'ONLINE';
+  if (s === 'DEGRADED' || s === 'AGENT_HEALTH_STATE_DEGRADED') return 'DEGRADED';
+  if (s === 'OFFLINE' || s === 'AGENT_HEALTH_STATE_OFFLINE') return 'OFFLINE';
+  return 'OTHER';
+}
+
+function isCollectorHealthy(state: string): boolean {
+  const s = (state || '').toUpperCase();
+  return s === 'OK' || s === 'COLLECTOR_STATE_OK';
+}
+
 const SCHEMA_LABEL_MAP = new Map(FACT_SCHEMA.map((f) => [f.key, f.label]));
 
 export function buildContinuousOpsReport(input: ContinuousOpsInput): ContinuousOpsReport {
@@ -191,8 +204,17 @@ export function buildContinuousOpsReport(input: ContinuousOpsInput): ContinuousO
     for (const cur of input.latestRun.results) {
       const prev = baseMap.get(cur.ruleId);
       if (!prev || prev.status === cur.status) continue;
+      // FAIL/PARTIAL -> UNKNOWN 은 해소(개선)가 아니라 수집 중단·관측 불능이므로 CHANGED로 분류한다.
+      const lostVisibilityFromFailure =
+        cur.status === 'UNKNOWN' && (prev.status === 'FAIL' || prev.status === 'PARTIAL');
       const diff = STATUS_RANK[cur.status] - STATUS_RANK[prev.status];
-      const direction: StatusDriftItem['direction'] = diff < 0 ? 'REGRESSED' : diff > 0 ? 'IMPROVED' : 'CHANGED';
+      const direction: StatusDriftItem['direction'] = lostVisibilityFromFailure
+        ? 'CHANGED'
+        : diff < 0
+          ? 'REGRESSED'
+          : diff > 0
+            ? 'IMPROVED'
+            : 'CHANGED';
       const item: StatusDriftItem = {
         ruleId: cur.ruleId,
         ismspControlCode: cur.ismspControlCode,
@@ -227,10 +249,10 @@ export function buildContinuousOpsReport(input: ContinuousOpsInput): ContinuousO
   const unknownCount = input.latestRun.summary.unknownCount ?? 0;
   const determinableRate = applicable > 0 ? Math.round(((applicable - unknownCount) / applicable) * 1000) / 10 : 100;
 
-  // 에이전트·수집기 건강도
-  const onlineCount = input.agents.filter((a) => a.healthState === 'ONLINE').length;
-  const degradedCount = input.agents.filter((a) => a.healthState === 'DEGRADED').length;
-  const offlineCount = input.agents.filter((a) => a.healthState === 'OFFLINE').length;
+  // 에이전트·수집기 건강도 (Protobuf enum명과 단축명 모두 지원)
+  const onlineCount = input.agents.filter((a) => normalizeHealthState(a.healthState) === 'ONLINE').length;
+  const degradedCount = input.agents.filter((a) => normalizeHealthState(a.healthState) === 'DEGRADED').length;
+  const offlineCount = input.agents.filter((a) => normalizeHealthState(a.healthState) === 'OFFLINE').length;
   const reportsInPeriod = input.agentReports.filter((r) => Date.parse(r.reportedAt) >= startMs).length;
   const onlineAgentRate =
     input.agents.length > 0 ? Math.round((onlineCount / input.agents.length) * 1000) / 10 : null;
@@ -274,7 +296,7 @@ export function buildContinuousOpsReport(input: ContinuousOpsInput): ContinuousO
     const approvedMs = Date.parse(`${ev.approvedDate}T00:00:00Z`);
     if (Number.isNaN(approvedMs)) continue;
     const expiresMs = approvedMs + ev.renewalCycleDays * 24 * 60 * 60 * 1000;
-    const daysRemaining = Math.ceil((expiresMs - nowMs) / (24 * 60 * 60 * 1000));
+    const daysRemaining = Math.floor((expiresMs - nowMs) / (24 * 60 * 60 * 1000));
     if (daysRemaining <= 60) {
       evidenceItems.push({
         factKey,
@@ -347,7 +369,7 @@ export function buildContinuousOpsReport(input: ContinuousOpsInput): ContinuousO
         healthState: a.healthState,
         lastHeartbeatAt: a.lastHeartbeatAt,
         issueCollectors: (a.collectors ?? [])
-          .filter((c) => c.state !== 'OK')
+          .filter((c) => !isCollectorHealthy(c.state))
           .map((c) => ({ collectorName: c.collectorName, state: c.state, errorCode: c.errorCode })),
       })),
     },

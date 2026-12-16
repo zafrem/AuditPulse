@@ -4,8 +4,9 @@ import { FRAMEWORKS_DIR, REPO_ROOT } from '../paths.js';
 import type { EvaluationRule } from '../types.js';
 import { validateRule } from './ruleValidation.js';
 
-/** 에이전트 수집기가 실제로 보고하는 팩트 키 (agents/src/collectors, db-idp 팩트 파일 포함) */
+/** 에이전트 수집기가 실제로 보고하는 팩트 키 (agents/src/collectors: AWS/Host/DB·IdP/DataHub/LogReceiver 포함) */
 export const AUTO_COLLECTABLE_FACTS: ReadonlySet<string> = new Set([
+  'dev.source_code_access_and_secrets_protected',
   'privacy.auto_destruction_enabled',
   'tech.access_log_monthly_audit_enabled',
   'tech.access_log_retention_days',
@@ -17,11 +18,14 @@ export const AUTO_COLLECTABLE_FACTS: ReadonlySet<string> = new Set([
   'tech.cloud_public_storage_blocked',
   'tech.cloud_volumes_encrypted',
   'tech.encrypted_fields',
+  'tech.endpoint_encryption_and_mdm_enforced',
   'tech.host_firewall_enabled',
   'tech.iam_access_key_max_age_days',
   'tech.kms_key_rotation_enabled',
   'tech.password_complexity_types',
   'tech.password_min_length',
+  'tech.remote_access_vpn_mfa_enforced',
+  'tech.security_patch_management_enforced',
   'tech.ssh_root_login_disabled',
   'tech.terminated_account_revoked_within_hours',
   'tech.threat_detection_enabled',

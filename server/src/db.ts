@@ -12,11 +12,14 @@ import type {
   AgentFactObservationRecord,
   AgentNodeRecord,
   AgentReportSummary,
+  ArchitectureRequestRecord,
   AuditLogEntry,
   EvaluationRule,
   EvaluationRun,
+  EvidenceRecord,
   LawBaseline,
   NotificationDeliveryRecord,
+  PolicyDocumentRecord,
   PostureSnapshot,
   QueuedAgentCommand,
   RuleDraftProposal,
@@ -183,6 +186,33 @@ export class AuditPulseStore {
         sent_at TEXT NOT NULL,
         payload_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS architecture_requests (
+        id TEXT PRIMARY KEY,
+        domain_team TEXT NOT NULL,
+        status TEXT NOT NULL,
+        due_date TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS policy_documents (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        version TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS evidence_items (
+        id TEXT PRIMARY KEY,
+        fact_key TEXT NOT NULL,
+        approved_date TEXT NOT NULL,
+        uploaded_at TEXT NOT NULL,
+        review_status TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
     `);
   }
 
@@ -250,6 +280,74 @@ export class AuditPulseStore {
     this.db
       .prepare('INSERT INTO meta_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, value);
+  }
+
+  deleteMeta(key: string): void {
+    this.db.prepare('DELETE FROM meta_state WHERE key = ?').run(key);
+  }
+
+  /**
+   * 모든 운영 데이터를 삭제하고 규칙셋·법령 기준선만 기본값으로 복원한다.
+   * 암호화된 증적 파일과 감사 로그 내보내기(audit.jsonl) 해시 체인도 함께 초기화한다.
+   */
+  resetAllOperationalData(): void {
+    this.db.exec(`
+      DELETE FROM posture_snapshots;
+      DELETE FROM evaluation_runs;
+      DELETE FROM agents;
+      DELETE FROM agent_reports;
+      DELETE FROM agent_latest_facts;
+      DELETE FROM agent_commands;
+      DELETE FROM action_items;
+      DELETE FROM notification_deliveries;
+      DELETE FROM inventory_systems;
+      DELETE FROM architecture_requests;
+      DELETE FROM policy_documents;
+      DELETE FROM evidence_items;
+      DELETE FROM analysis_reports;
+      DELETE FROM law_snapshots;
+      DELETE FROM law_change_sets;
+      DELETE FROM rule_proposals;
+      DELETE FROM llm_cache;
+      DELETE FROM audit_logs;
+      DELETE FROM rules;
+      DELETE FROM law_baselines;
+    `);
+
+    const operationalMetaKeys = [
+      'internal_policy_mapping',
+      'policy_portfolio_llm_review',
+      'notification_settings',
+      'llm_usage',
+    ];
+    for (const key of operationalMetaKeys) {
+      this.deleteMeta(key);
+    }
+
+    for (const rule of INITIAL_RULES) {
+      this.upsertRule(rule);
+    }
+    this.setMeta('ruleset_version', INITIAL_RULESET_VERSION);
+
+    for (const law of INITIAL_LAW_BASELINES) {
+      this.upsertLawBaseline(law);
+    }
+    this.setMeta('law_baseline_version', '2026-Q4-BASELINE');
+
+    // 증적 디렉토리 내 암호화 실물 파일 일괄 삭제
+    if (fs.existsSync(this.evidenceDir)) {
+      for (const entry of fs.readdirSync(this.evidenceDir)) {
+        const full = path.join(this.evidenceDir, entry);
+        try {
+          fs.rmSync(full, { recursive: true, force: true });
+        } catch {
+          // ignore individual unlink failure
+        }
+      }
+    }
+
+    // 감사 로그 JSONL 해시 체인 제네시스 초기화
+    this.auditExporter.reset();
   }
 
   getCurrentPosture(): PostureSnapshot {
@@ -664,5 +762,117 @@ export class AuditPulseStore {
       .prepare('SELECT payload_json FROM notification_deliveries ORDER BY sent_at DESC LIMIT ?')
       .all(limit) as Array<{ payload_json: string }>;
     return rows.map((r) => JSON.parse(r.payload_json) as NotificationDeliveryRecord);
+  }
+
+  // === 도메인팀 아키텍처 · 개인정보 흐름 요청 및 취합 ===
+
+  upsertArchitectureRequest(record: ArchitectureRequestRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO architecture_requests (id, domain_team, status, due_date, updated_at, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           domain_team = excluded.domain_team,
+           status = excluded.status,
+           due_date = excluded.due_date,
+           updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json`,
+      )
+      .run(record.id, record.domainTeam, record.status, record.dueDate, record.updatedAt, JSON.stringify(record));
+  }
+
+  getArchitectureRequestById(id: string): ArchitectureRequestRecord | null {
+    const row = this.db.prepare('SELECT payload_json FROM architecture_requests WHERE id = ?').get(id) as
+      | { payload_json: string }
+      | undefined;
+    return row ? (JSON.parse(row.payload_json) as ArchitectureRequestRecord) : null;
+  }
+
+  listArchitectureRequests(): ArchitectureRequestRecord[] {
+    const rows = this.db
+      .prepare('SELECT payload_json FROM architecture_requests ORDER BY updated_at DESC')
+      .all() as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as ArchitectureRequestRecord);
+  }
+
+  deleteArchitectureRequest(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM architecture_requests WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  // === 다중 사규 문서 저장소 (Policy Library) ===
+
+  upsertPolicyDocument(doc: PolicyDocumentRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO policy_documents (id, name, category, version, updated_at, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           category = excluded.category,
+           version = excluded.version,
+           updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json`,
+      )
+      .run(doc.id, doc.name, doc.category, doc.version, doc.updatedAt, JSON.stringify(doc));
+  }
+
+  getPolicyDocumentById(id: string): PolicyDocumentRecord | null {
+    const row = this.db.prepare('SELECT payload_json FROM policy_documents WHERE id = ?').get(id) as
+      | { payload_json: string }
+      | undefined;
+    return row ? (JSON.parse(row.payload_json) as PolicyDocumentRecord) : null;
+  }
+
+  listPolicyDocuments(): PolicyDocumentRecord[] {
+    const rows = this.db
+      .prepare('SELECT payload_json FROM policy_documents ORDER BY updated_at DESC')
+      .all() as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as PolicyDocumentRecord);
+  }
+
+  deletePolicyDocument(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM policy_documents WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  // === 시계열 다중 증적 저장소 (Evidence Vault) ===
+
+  upsertEvidenceItem(ev: EvidenceRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO evidence_items (id, fact_key, approved_date, uploaded_at, review_status, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           approved_date = excluded.approved_date,
+           review_status = excluded.review_status,
+           payload_json = excluded.payload_json`,
+      )
+      .run(
+        ev.id,
+        ev.factKey,
+        ev.approvedDate,
+        ev.uploadedAt,
+        ev.reviewStatus ?? 'APPROVED',
+        JSON.stringify(ev),
+      );
+  }
+
+  getEvidenceItemById(id: string): EvidenceRecord | null {
+    const row = this.db.prepare('SELECT payload_json FROM evidence_items WHERE id = ?').get(id) as
+      | { payload_json: string }
+      | undefined;
+    return row ? (JSON.parse(row.payload_json) as EvidenceRecord) : null;
+  }
+
+  listEvidenceItems(factKey?: string): EvidenceRecord[] {
+    const rows = factKey
+      ? (this.db
+          .prepare('SELECT payload_json FROM evidence_items WHERE fact_key = ? ORDER BY approved_date DESC, uploaded_at DESC')
+          .all(factKey) as Array<{ payload_json: string }>)
+      : (this.db
+          .prepare('SELECT payload_json FROM evidence_items ORDER BY approved_date DESC, uploaded_at DESC')
+          .all() as Array<{ payload_json: string }>);
+    return rows.map((r) => JSON.parse(r.payload_json) as EvidenceRecord);
   }
 }

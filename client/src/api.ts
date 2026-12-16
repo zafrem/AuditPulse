@@ -3,15 +3,23 @@ import type {
   ActionItemsResponse,
   ActionItemStatus,
   AgentsOverviewResponse,
+  ArchitectureOverviewResponse,
+  ArchitectureRequestRecord,
+  ArchitectureSubmission,
   AuditLogEntry,
   EvaluationHistoryItem,
   EvaluationRule,
   EvaluationRun,
+  EvidenceRecord,
   FactConflict,
   FactFieldDefinition,
+  FrameworkEvaluationView,
   FrameworkPackOverview,
   LawBaseline,
+  PolicyDocumentCategory,
   PolicyMappingAnalysis,
+  PolicyPortfolioLlmReview,
+  PolicyPortfolioResponse,
   InventoryRecommendationReport,
   InventorySystem,
   LawGapReport,
@@ -23,6 +31,7 @@ import type {
   PostureSnapshot,
   RuleDraftProposal,
   SchedulerStatus,
+  UnifiedStrictestBaseline,
 } from './types';
 
 const TOKEN_KEY = 'auditpulse_api_token';
@@ -35,21 +44,31 @@ function getToken(): string | null {
   }
 }
 
-/** API 토큰이 없거나 거부(401)되면 한 번 입력받아 저장한 뒤 재시도한다. */
-async function authedFetch(url: string, init?: RequestInit, retry = true): Promise<Response> {
+export class UnauthorizedError extends Error {
+  constructor(message = 'API 인증 토큰이 필요합니다.') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+const unauthorizedListeners = new Set<() => void>();
+
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+/** API 토큰 헤더를 첨부해 요청하고, 401 응답 시 로그인 모달 트리거 콜백을 호출한다. */
+async function authedFetch(url: string, init?: RequestInit): Promise<Response> {
   const token = getToken();
   const headers = new Headers(init?.headers);
   if (token) headers.set('Authorization', `Bearer ${token}`);
   const res = await fetch(url, { ...init, headers });
-  if (res.status === 401 && retry) {
-    const input = window.prompt('API 토큰을 입력하세요 (관리자에게 발급받은 값)');
-    if (input && input.trim()) {
-      try {
-        localStorage.setItem(TOKEN_KEY, input.trim());
-      } catch {
-        // 저장 불가 환경에서는 이번 요청에만 사용
-      }
-      return authedFetch(url, init, false);
+  if (res.status === 401) {
+    for (const listener of unauthorizedListeners) {
+      listener();
     }
   }
   return res;
@@ -96,6 +115,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
         errors?: Array<{ key: string; message: string }>;
         conflicts?: FactConflict[];
       };
+      if (res.status === 401) {
+        throw new UnauthorizedError(data.message ?? msg);
+      }
       if (res.status === 409 && data.conflicts?.length) {
         throw new FactConflictError(data.message ?? msg, data.conflicts);
       }
@@ -105,8 +127,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
         msg = data.message;
       }
     } catch (e) {
-      if (e instanceof FactConflictError) throw e;
+      if (e instanceof FactConflictError || e instanceof UnauthorizedError) throw e;
     }
+    if (res.status === 401) throw new UnauthorizedError(msg);
     throw new Error(msg);
   }
   return (await res.json()) as T;
@@ -149,6 +172,7 @@ export const api = {
     renewalCycleDays: number;
     owner: string;
     documentType: string;
+    periodLabel?: string;
     file?: File | null;
     fileName?: string;
   }) => {
@@ -158,13 +182,28 @@ export const api = {
     form.append('renewalCycleDays', String(payload.renewalCycleDays));
     form.append('owner', payload.owner);
     form.append('documentType', payload.documentType);
+    if (payload.periodLabel) form.append('periodLabel', payload.periodLabel);
     if (payload.file) form.append('file', payload.file);
     if (payload.fileName) form.append('fileName', payload.fileName);
-    return request<{ posture: PostureSnapshot; evaluation: EvaluationRun }>('/api/v1/posture/evidence', {
+    return request<{ posture: PostureSnapshot; evaluation: EvaluationRun; historyCount?: number }>('/api/v1/posture/evidence', {
       method: 'POST',
       body: form,
     });
   },
+  getEvidences: (factKey?: string) =>
+    request<{
+      summary: { total: number; approved: number; pending: number; rejected: number; encryptedFiles: number };
+      countsByFact: Record<string, number>;
+      items: EvidenceRecord[];
+    }>(factKey ? `/api/v1/evidences?factKey=${encodeURIComponent(factKey)}` : '/api/v1/evidences'),
+  downloadEvidenceById: (id: string, fileName: string) =>
+    api.downloadFile(`/api/v1/evidences/${encodeURIComponent(id)}/download`, fileName),
+  reviewEvidence: (id: string, reviewStatus: 'APPROVED' | 'REJECTED', reviewNote?: string) =>
+    request<{ evidence: EvidenceRecord; evaluation: EvaluationRun }>(`/api/v1/evidences/${encodeURIComponent(id)}/review`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reviewStatus, reviewNote }),
+    }),
   getEvaluations: () =>
     request<{ latest: EvaluationRun | null; history: EvaluationHistoryItem[] }>('/api/v1/evaluations'),
   getEvaluationById: (id: string) => request<EvaluationRun>(`/api/v1/evaluations/${id}`),
@@ -189,8 +228,17 @@ export const api = {
       invalidRules: Array<{ ruleId: string; errors: string[] }>;
     }>('/api/v1/coverage'),
   getFrameworks: () => request<{ frameworks: FrameworkPackOverview[] }>('/api/v1/frameworks'),
+  getFrameworkBaseline: (ids?: string[]) =>
+    request<UnifiedStrictestBaseline>(
+      ids && ids.length > 0
+        ? `/api/v1/frameworks/baseline?ids=${encodeURIComponent(ids.join(','))}`
+        : '/api/v1/frameworks/baseline',
+    ),
+  evaluateFramework: (id: string) => request<FrameworkEvaluationView>(`/api/v1/frameworks/${encodeURIComponent(id)}/evaluate`),
   downloadFrameworkReport: async (id: string, format: 'md' | 'json') =>
     api.downloadFile(`/api/v1/frameworks/${encodeURIComponent(id)}/report?format=${format}`, `framework-${id}.${format}`),
+  downloadFrameworkBinderZip: async (id: string) =>
+    api.downloadFile(`/api/v1/frameworks/${encodeURIComponent(id)}/binder.zip`, `${id}-binder.zip`),
   getPolicyMapperSample: () =>
     request<{ policyName: string; policyText: string; llmReady: boolean }>('/api/v1/policy-mapper/sample'),
   getCurrentPolicyMapping: () =>
@@ -212,6 +260,51 @@ export const api = {
       '/api/v1/policy-mapper/publish-pack',
       { method: 'POST' },
     ),
+  getPolicyPortfolio: () => request<PolicyPortfolioResponse>('/api/v1/policy-mapper/documents'),
+  importPolicyFiles: (files: File[], opts?: { category?: PolicyDocumentCategory; version?: string; useLlm?: boolean }) => {
+    const form = new FormData();
+    for (const f of files) form.append('files', f);
+    if (opts?.category) form.append('category', opts.category);
+    if (opts?.version) form.append('version', opts.version);
+    if (opts?.useLlm !== undefined) form.append('useLlm', String(opts.useLlm));
+    return request<{ importedCount: number } & PolicyPortfolioResponse>('/api/v1/policy-mapper/documents/import', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  importPolicyText: (payload: {
+    name: string;
+    category: PolicyDocumentCategory;
+    version: string;
+    content: string;
+    useLlm: boolean;
+  }) =>
+    request<{ importedCount: number } & PolicyPortfolioResponse>('/api/v1/policy-mapper/documents/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  importSamplePolicies: () =>
+    request<{ importedCount: number } & PolicyPortfolioResponse>('/api/v1/policy-mapper/documents/import-samples', {
+      method: 'POST',
+    }),
+  deletePolicyDocument: (id: string) =>
+    request<{ deleted: string; portfolio: PolicyPortfolioResponse['portfolio'] }>(
+      `/api/v1/policy-mapper/documents/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  runPolicyPortfolioLlmReview: () =>
+    request<{ llmReview: PolicyPortfolioLlmReview; portfolio: PolicyPortfolioResponse['portfolio'] }>(
+      '/api/v1/policy-mapper/portfolio/llm-review',
+      { method: 'POST' },
+    ),
+  publishPolicyPortfolioPack: () =>
+    request<{ published: { packDir: string; controlCount: number; mappedRuleCount: number }; frameworkId: string }>(
+      '/api/v1/policy-mapper/portfolio/publish-pack',
+      { method: 'POST' },
+    ),
+  downloadPolicyPortfolioReport: (format: 'md' | 'json') =>
+    api.downloadFile(`/api/v1/policy-mapper/portfolio/report?format=${format}`, `policy-portfolio.${format}`),
   getLlmSettings: () => request<LlmSettings>('/api/v1/settings/llm'),
   saveLlmSettings: (patch: Partial<LlmSettings>) =>
     request<LlmSettings>('/api/v1/settings/llm', {
@@ -295,11 +388,92 @@ export const api = {
       checkedLines: number;
       issues: Array<{ line?: number; message: string }>;
     }>('/api/v1/audit-logs/verify'),
-  getAuthMe: () => request<{ authEnabled: boolean; actor: { name: string; role: string } }>('/api/v1/auth/me'),
+  getAuthMe: () =>
+    request<{
+      authEnabled: boolean;
+      isProduction?: boolean;
+      mockConnectorEnabled?: boolean;
+      dataResetEnabled?: boolean;
+      demoSeedEnabled?: boolean;
+      actor: { name: string; role: string };
+    }>('/api/v1/auth/me'),
+  resetAllData: () =>
+    request<{
+      reset: true;
+      posture: PostureSnapshot;
+      evaluation: null;
+      removedInternalPolicyPack: boolean;
+    }>('/api/v1/system/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: 'RESET_ALL_DATA' }),
+    }),
+  loadDemoData: () =>
+    request<{
+      seeded: true;
+      summary: {
+        companyName: string;
+        complianceRate: number;
+        evidencesCount: number;
+        inventoryCount: number;
+        agentsCount: number;
+        policiesCount: number;
+        architectureRequestsCount: number;
+      };
+      posture: PostureSnapshot;
+      evaluation: EvaluationRun;
+    }>('/api/v1/system/load-demo', {
+      method: 'POST',
+    }),
   downloadEvidence: (factKey: string, fileName: string) =>
     api.downloadFile(`/api/v1/posture/evidence/${encodeURIComponent(factKey)}/download`, fileName),
   getAgents: () => request<AgentsOverviewResponse>('/api/v1/agents'),
   getActions: () => request<ActionItemsResponse>('/api/v1/actions'),
+  getArchitectureRequests: () => request<ArchitectureOverviewResponse>('/api/v1/architecture/requests'),
+  createArchitectureRequest: (payload: {
+    title: string;
+    domainTeam: string;
+    owner: string;
+    dueDate: string;
+    targetFrameworks: string[];
+    requestNote: string;
+  }) =>
+    request<{ request: ArchitectureRequestRecord } & ArchitectureOverviewResponse>('/api/v1/architecture/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  submitArchitecture: (
+    id: string,
+    payload: Omit<ArchitectureSubmission, 'submittedBy' | 'submittedAt'>,
+  ) =>
+    request<{ request: ArchitectureRequestRecord } & ArchitectureOverviewResponse>(
+      `/api/v1/architecture/requests/${encodeURIComponent(id)}/submit`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+  reviewArchitecture: (
+    id: string,
+    payload: { decision: 'APPROVE' | 'REQUEST_CHANGES'; note?: string; syncToInventory?: boolean },
+  ) =>
+    request<{ request: ArchitectureRequestRecord; syncedInventoryCount: number } & ArchitectureOverviewResponse>(
+      `/api/v1/architecture/requests/${encodeURIComponent(id)}/review`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteArchitectureRequest: (id: string) =>
+    request<{ deleted: string } & ArchitectureOverviewResponse>(
+      `/api/v1/architecture/requests/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  downloadArchitectureReport: (format: 'md' | 'json') =>
+    api.downloadFile(`/api/v1/architecture/report?format=${format}`, `architecture-report.${format}`),
   syncActions: () => request<ActionItemsResponse>('/api/v1/actions/sync', { method: 'POST' }),
   updateAction: (
     id: string,

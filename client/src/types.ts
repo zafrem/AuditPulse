@@ -59,6 +59,8 @@ export interface FactEntry {
   };
 }
 
+export type EvidenceReviewStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
 export interface EvidenceRecord {
   id: string;
   factKey: string;
@@ -70,9 +72,15 @@ export interface EvidenceRecord {
   sha256: string;
   uploadedAt: string;
   storedPath?: string;
+  hasFile?: boolean;
   encrypted?: boolean;
   mimeType?: string;
   fileSize?: number;
+  periodLabel?: string;
+  reviewStatus?: EvidenceReviewStatus;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  reviewNote?: string | null;
 }
 
 export interface PostureSnapshot {
@@ -390,6 +398,12 @@ export interface InventoryRecommendationReport {
 
 export type ActionItemStatus = 'OPEN' | 'IN_PROGRESS' | 'RESOLVED';
 
+export interface FrameworkImpactRef {
+  frameworkId: string;
+  shortName: string;
+  controlCodes: string[];
+}
+
 export interface ActionItemRecord {
   id: string;
   ruleId: string;
@@ -408,6 +422,7 @@ export interface ActionItemRecord {
   createdAt: string;
   updatedAt: string;
   resolvedAt: string | null;
+  impactedFrameworks?: FrameworkImpactRef[];
 }
 
 export interface ActionItemsResponse {
@@ -475,6 +490,50 @@ export interface FrameworkPackOverview {
   } | null;
 }
 
+export type FrameworkControlStatus = EvaluationStatus | 'UNMAPPED';
+
+export interface FrameworkControlResult {
+  code: string;
+  name: string;
+  domain: string;
+  status: FrameworkControlStatus;
+  linkedRuleIds: string[];
+  reasons: string[];
+}
+
+export interface FrameworkDomainSummary {
+  domain: string;
+  total: number;
+  applicable: number;
+  pass: number;
+  warn: number;
+  partial: number;
+  fail: number;
+  unknown: number;
+  na: number;
+  unmapped: number;
+  complianceRate: number;
+}
+
+export interface FrameworkEvaluationView {
+  framework: {
+    id: string;
+    name: string;
+    shortName: string;
+    version: string;
+    jurisdiction: string;
+    category: 'certification' | 'regulation' | 'internal';
+    isDefault: boolean;
+    description: string;
+  };
+  sourceEvaluationId: string;
+  evaluatedAt: string;
+  companyName: string;
+  summary: NonNullable<FrameworkPackOverview['summary']>;
+  domainSummaries: FrameworkDomainSummary[];
+  controls: FrameworkControlResult[];
+}
+
 export type PolicyStrictness = 'STRICTER' | 'ALIGNED' | 'WEAKER' | 'CUSTOM';
 
 export interface PolicyCondition {
@@ -532,4 +591,293 @@ export interface PolicyMappingAnalysis {
     severity: string;
     suggestion: string;
   }>;
+}
+
+export interface UnifiedBaselineRequirement {
+  factKey: string;
+  label: string;
+  strictestCondition: { fact: string; op: string; value: boolean | string | number | string[] };
+  currentStatus: 'PASS' | 'FAIL' | 'UNKNOWN';
+  observedValue: unknown;
+  observedSource: string | null;
+  detail: string;
+  drivingFrameworks: Array<{ frameworkId: string; shortName: string }>;
+  allFrameworks: Array<{ frameworkId: string; shortName: string }>;
+  hasDivergentThresholds: boolean;
+}
+
+export interface UnifiedStrictestBaseline {
+  selectedFrameworks: Array<{ id: string; shortName: string; name: string }>;
+  totalFacts: number;
+  passCount: number;
+  failCount: number;
+  unknownCount: number;
+  divergentCount: number;
+  readinessRate: number;
+  items: UnifiedBaselineRequirement[];
+}
+
+export type ArchitectureRequestStatus = 'REQUESTED' | 'SUBMITTED' | 'CHANGES_REQUESTED' | 'APPROVED';
+export type ArchitectureNetworkZone = 'PUBLIC_DMZ' | 'PRIVATE_VPC' | 'INTERNAL_CORP' | 'HYBRID';
+export type ArchitectureComponentRole = 'WEB' | 'API' | 'DB' | 'CACHE' | 'QUEUE' | 'STORAGE' | 'BATCH' | 'OTHER';
+export type DataFlowLegalBasis =
+  | 'CONSENT'
+  | 'CONTRACT'
+  | 'LEGAL_OBLIGATION'
+  | 'ENTRUSTMENT'
+  | 'THIRD_PARTY'
+  | 'NONE';
+
+export interface ArchitectureComponent {
+  name: string;
+  role: ArchitectureComponentRole;
+  techStack: string;
+  storesPersonalData: boolean;
+  encryptedAtRest: boolean;
+}
+
+export interface ArchitectureDataFlow {
+  source: string;
+  target: string;
+  protocol: string;
+  dataTypes: string[];
+  containsPersonalData: boolean;
+  legalBasis: DataFlowLegalBasis;
+  crossBorder: boolean;
+  retentionPeriod: string;
+}
+
+export interface ArchitectureExternalVendor {
+  vendorName: string;
+  purpose: string;
+  dataShared: string;
+  contractReviewed: boolean;
+  crossBorderCountry: string;
+}
+
+export interface ArchitectureSubmission {
+  serviceName: string;
+  inCertificationScope: boolean;
+  networkZone: ArchitectureNetworkZone;
+  ciaRating: { confidentiality: 1 | 2 | 3; integrity: 1 | 2 | 3; availability: 1 | 2 | 3 };
+  components: ArchitectureComponent[];
+  dataFlows: ArchitectureDataFlow[];
+  externalVendors: ArchitectureExternalVendor[];
+  diagramNotes: string;
+  submittedBy: string;
+  submittedAt: string;
+}
+
+export interface ArchitectureRequestRecord {
+  id: string;
+  title: string;
+  domainTeam: string;
+  owner: string;
+  dueDate: string;
+  targetFrameworks: string[];
+  targetSystemIds: string[];
+  requestNote: string;
+  status: ArchitectureRequestStatus;
+  requestedBy: string;
+  requestedAt: string;
+  updatedAt: string;
+  submission: ArchitectureSubmission | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  reviewNote: string | null;
+}
+
+export interface ArchitectureAggregationReport {
+  generatedAt: string;
+  summary: {
+    totalRequests: number;
+    requestedCount: number;
+    submittedCount: number;
+    changesRequestedCount: number;
+    approvedCount: number;
+    overdueCount: number;
+    responseRate: number;
+    approvalRate: number;
+    scopedServiceCount: number;
+    totalComponents: number;
+    piiComponents: number;
+    unencryptedPiiComponents: number;
+    totalDataFlows: number;
+    piiFlows: number;
+    crossBorderFlows: number;
+    totalVendors: number;
+    unreviewedVendorContracts: number;
+  };
+  alerts: string[];
+  components: Array<ArchitectureComponent & { requestId: string; domainTeam: string; serviceName: string; status: string }>;
+  dataFlows: Array<ArchitectureDataFlow & { requestId: string; domainTeam: string; serviceName: string; status: string }>;
+  externalVendors: Array<
+    ArchitectureExternalVendor & { requestId: string; domainTeam: string; serviceName: string; status: string }
+  >;
+  mermaidDiagram: string;
+}
+
+export interface ArchitectureOverviewResponse {
+  requests: ArchitectureRequestRecord[];
+  aggregation: ArchitectureAggregationReport;
+}
+
+export type PolicyDocumentCategory =
+  | 'SECURITY_POLICY'
+  | 'PRIVACY_PLAN'
+  | 'INFRA_STANDARD'
+  | 'DEV_GUIDELINE'
+  | 'HR_OPERATIONS'
+  | 'OTHER';
+
+export interface PolicyPortfolioConflict {
+  id: string;
+  type: 'DIRECT_CONTRADICTION' | 'THRESHOLD_CONFLICT' | 'DUPLICATE_CLAUSE';
+  severity: 'CRITICAL' | 'HIGH' | 'LOW';
+  factKey: string;
+  factLabel: string;
+  summary: string;
+  recommendedCondition: { fact: string; op: string; value: unknown };
+  resolutionGuide: string;
+  clauses: Array<{
+    documentId: string;
+    documentName: string;
+    clauseId: string;
+    title: string;
+    text: string;
+    condition: { fact: string; op: string; value: unknown };
+  }>;
+}
+
+export interface PolicyPortfolioDeficit {
+  documentId: string;
+  documentName: string;
+  clauseId: string;
+  title: string;
+  factKey: string;
+  factLabel: string;
+  policyCondition: { fact: string; op: string; value: unknown };
+  requiredCondition: { fact: string; op: string; value: unknown };
+  drivingFrameworks: Array<{ frameworkId: string; shortName: string }>;
+  reason: string;
+}
+
+export interface PolicyPortfolioOutdatedRef {
+  documentId: string;
+  documentName: string;
+  clauseId: string;
+  title: string;
+  code: string;
+  deprecatedTerm: string;
+  replacement: string;
+  severity: 'HIGH' | 'MEDIUM';
+}
+
+export interface PolicyPortfolioMissingControl {
+  ruleId: string;
+  ismspControlCode: string;
+  domain: string;
+  title: string;
+  severity: string;
+  impactedFrameworks: FrameworkImpactRef[];
+  suggestedAction: string;
+}
+
+export interface PolicyPortfolioRealityDrift {
+  factKey: string;
+  factLabel: string;
+  strictestPolicyCondition: { fact: string; op: string; value: unknown };
+  sourceDocuments: string[];
+  status: 'PASS' | 'FAIL' | 'UNKNOWN';
+  observedValue: unknown;
+  observedSource: string | null;
+  detail: string;
+}
+
+export interface PolicyPortfolioLlmReview {
+  id: string;
+  analyzedAt: string;
+  model: string;
+  documentSignature: string;
+  documentCount: number;
+  clauseCount: number;
+  redacted: boolean;
+  executiveSummary: string;
+  semanticConflicts: Array<{
+    severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
+    category: string;
+    title: string;
+    description: string;
+    involvedClauses: Array<{ documentName: string; clauseId: string; excerpt: string }>;
+    suggestedResolution: string;
+  }>;
+  ambiguities: Array<{
+    severity: 'HIGH' | 'MEDIUM' | 'LOW';
+    documentName: string;
+    clauseId: string;
+    vagueExpression: string;
+    auditRisk: string;
+    concreteRewrite: string;
+  }>;
+  semanticGaps: Array<{
+    severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
+    targetControl: string;
+    area: string;
+    gapDescription: string;
+    draftClause: string;
+  }>;
+}
+
+export interface PolicyPortfolioAnalysis {
+  analyzedAt: string;
+  documentSignature: string;
+  documents: Array<{
+    id: string;
+    name: string;
+    category: PolicyDocumentCategory;
+    version: string;
+    fileName: string;
+    interpreterMode: 'CLAUDE_LLM' | 'HEURISTIC' | 'HYBRID';
+    clauseCount: number;
+    mappedClauseCount: number;
+    importedBy: string;
+    updatedAt: string;
+  }>;
+  summary: {
+    totalDocuments: number;
+    totalClauses: number;
+    mappedClauses: number;
+    conflictCount: number;
+    duplicateCount: number;
+    deficitCount: number;
+    outdatedRefCount: number;
+    missingControlCount: number;
+    realityFailCount: number;
+    realityUnknownCount: number;
+    llmSemanticConflictCount: number;
+    llmAmbiguityCount: number;
+    llmSemanticGapCount: number;
+  };
+  conflicts: PolicyPortfolioConflict[];
+  deficits: PolicyPortfolioDeficit[];
+  outdatedReferences: PolicyPortfolioOutdatedRef[];
+  missingControls: PolicyPortfolioMissingControl[];
+  realityDrift: PolicyPortfolioRealityDrift[];
+  frameworkCoverage: Array<{
+    frameworkId: string;
+    shortName: string;
+    name: string;
+    totalControls: number;
+    coveredByPolicy: number;
+    coveragePercent: number;
+  }>;
+  llmReview: PolicyPortfolioLlmReview | null;
+  llmReviewStale: boolean;
+}
+
+export interface PolicyPortfolioResponse {
+  portfolio: PolicyPortfolioAnalysis;
+  llmReady: boolean;
+  apiKeyConfigured?: boolean;
+  allowCompanyData?: boolean;
 }

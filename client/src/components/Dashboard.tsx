@@ -1,24 +1,31 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ClipboardList,
   Clock,
+  Database,
   Download,
+  Eye,
   FileSpreadsheet,
   FileText,
   Play,
   ShieldAlert,
   TrendingUp,
+  X,
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
   EvaluationHistoryItem,
   EvaluationRun,
+  FrameworkControlStatus,
+  FrameworkEvaluationView,
   FrameworkPackOverview,
   RuleEvaluationItem,
   SchedulerStatus,
+  UnifiedStrictestBaseline,
 } from '../types';
 
 interface DashboardProps {
@@ -26,6 +33,10 @@ interface DashboardProps {
   history: EvaluationHistoryItem[];
   scheduler: SchedulerStatus | null;
   frameworks?: FrameworkPackOverview[];
+  loaded?: boolean;
+  canLoadDemo?: boolean;
+  onGoToPosture?: () => void;
+  onLoadDemo?: () => Promise<void>;
   onRunNow: () => Promise<void>;
   onSelectHistory: (id: string) => Promise<void>;
   onUpdateScheduler: (payload: { enabled?: boolean; intervalSeconds?: number }) => Promise<void>;
@@ -38,6 +49,11 @@ const STATUS_BADGE: Record<RuleEvaluationItem['status'], { label: string; cls: s
   FAIL: { label: '미충족', cls: 'badge-fail' },
   'N/A': { label: '해당없음', cls: 'badge-na' },
   UNKNOWN: { label: '판정불가', cls: 'badge-unknown' },
+};
+
+const FW_STATUS_BADGE: Record<FrameworkControlStatus, { label: string; cls: string }> = {
+  ...STATUS_BADGE,
+  UNMAPPED: { label: '미매핑', cls: 'badge-na' },
 };
 
 const ComplianceGauge: React.FC<{ rate: number }> = ({ rate }) => {
@@ -121,6 +137,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
   history,
   scheduler,
   frameworks = [],
+  loaded = false,
+  canLoadDemo = false,
+  onGoToPosture,
+  onLoadDemo,
   onRunNow,
   onSelectHistory,
   onUpdateScheduler,
@@ -129,6 +149,68 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [selectedItem, setSelectedItem] = useState<RuleEvaluationItem | null>(null);
   const [busy, setBusy] = useState(false);
   const [opsDays, setOpsDays] = useState<number>(30);
+
+  // 멀티 프레임워크 상세 드릴다운 상태
+  const [selectedFrameworkId, setSelectedFrameworkId] = useState<string | null>(null);
+  const [frameworkView, setFrameworkView] = useState<FrameworkEvaluationView | null>(null);
+  const [frameworkLoading, setFrameworkLoading] = useState(false);
+  const [frameworkError, setFrameworkError] = useState<string | null>(null);
+  const [fwFilterStatus, setFwFilterStatus] = useState<string>('ALL');
+
+  // 통합 최강 기준선(Unified Strictest Baseline) 상태
+  const [showBaseline, setShowBaseline] = useState(false);
+  const [baselineIds, setBaselineIds] = useState<string[]>([]);
+  const [baseline, setBaseline] = useState<UnifiedStrictestBaseline | null>(null);
+  const [baselineOnlyDivergent, setBaselineOnlyDivergent] = useState(false);
+
+  useEffect(() => {
+    if (!showBaseline || !evaluation) return;
+    let cancelled = false;
+    api
+      .getFrameworkBaseline(baselineIds.length > 0 ? baselineIds : undefined)
+      .then((res) => {
+        if (!cancelled) setBaseline(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showBaseline, baselineIds, evaluation?.id]);
+
+  useEffect(() => {
+    if (!selectedFrameworkId || !evaluation) {
+      setFrameworkView(null);
+      return;
+    }
+    let cancelled = false;
+    setFrameworkLoading(true);
+    setFrameworkError(null);
+    api
+      .evaluateFramework(selectedFrameworkId)
+      .then((view) => {
+        if (!cancelled) setFrameworkView(view);
+      })
+      .catch((err) => {
+        if (!cancelled) setFrameworkError((err as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled) setFrameworkLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedFrameworkId, evaluation?.id]);
+
+  const filteredFrameworkControls = useMemo(() => {
+    if (!frameworkView) return [];
+    if (fwFilterStatus === 'ALL') return frameworkView.controls;
+    if (fwFilterStatus === 'ISSUES') {
+      return frameworkView.controls.filter(
+        (c) => c.status === 'FAIL' || c.status === 'PARTIAL' || c.status === 'WARN' || c.status === 'UNKNOWN',
+      );
+    }
+    return frameworkView.controls.filter((c) => c.status === fwFilterStatus);
+  }, [frameworkView, fwFilterStatus]);
 
   const filteredResults = useMemo(() => {
     if (!evaluation) return [];
@@ -141,12 +223,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
     return evaluation.results.filter((r) => r.status === filterStatus);
   }, [evaluation, filterStatus]);
 
-  if (!evaluation) {
-    return <div className="card">평가 데이터를 불러오는 중입니다...</div>;
-  }
-
-  const { summary } = evaluation;
-
   const handleRun = async () => {
     setBusy(true);
     try {
@@ -155,6 +231,53 @@ export const Dashboard: React.FC<DashboardProps> = ({
       setBusy(false);
     }
   };
+
+  if (!evaluation) {
+    if (!loaded) {
+      return <div className="card">평가 데이터를 불러오는 중입니다...</div>;
+    }
+    return (
+      <div className="card" style={{ textAlign: 'center', padding: '48px 28px' }}>
+        <div style={{ display: 'inline-flex', padding: 14, borderRadius: 16, background: '#f1f5f9', marginBottom: 14 }}>
+          <Database size={28} color="#475569" />
+        </div>
+        <h2 style={{ margin: '0 0 8px', fontSize: 19 }}>평가 데이터가 없습니다 (초기화 상태)</h2>
+        <p className="text-sm text-muted" style={{ maxWidth: 520, margin: '0 auto 20px', lineHeight: 1.65 }}>
+          모든 운영 데이터가 삭제된 깨끗한 상태입니다. 정형 현황을 직접 입력해 컴플라이언스 점검을 시작하거나,
+          GitHub에 포함된 데모 데이터셋을 불러와 기능을 바로 체험할 수 있습니다.
+        </p>
+        <div style={{ display: 'flex', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
+          {onGoToPosture && (
+            <button type="button" className="btn btn-primary" onClick={onGoToPosture}>
+              <ClipboardList size={15} /> 정형 현황 입력하기
+            </button>
+          )}
+          <button type="button" className="btn btn-outline" disabled={busy} onClick={() => void handleRun()}>
+            <Play size={15} /> {busy ? '분석 중...' : '지금 즉시 분석 (빈 기준선)'}
+          </button>
+          {canLoadDemo && onLoadDemo && (
+            <button
+              type="button"
+              className="btn btn-outline"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onLoadDemo();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <Database size={15} /> 데모 데이터 불러오기
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const { summary } = evaluation;
 
   return (
     <div className="stack-lg">
@@ -255,15 +378,27 @@ export const Dashboard: React.FC<DashboardProps> = ({
       {/* 멀티 프레임워크 동시 준수 현황 (Collect Once, Comply Many) */}
       {frameworks.length > 0 && (
         <div className="card">
-          <div className="flex-between" style={{ marginBottom: 12 }}>
+          <div className="flex-between" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
             <div>
               <h3 className="card-title" style={{ margin: 0 }}>
                 멀티 프레임워크 동시 준수 현황 (Collect Once, Comply Many)
               </h3>
               <p className="text-xs text-muted" style={{ marginTop: 2 }}>
-                한 번 수집한 공통 팩트를 내장 프레임워크 팩(<code>frameworks/*</code>)별 기준에 자동 매핑한 결과입니다.
+                한 번 수집한 공통 팩트를 내장 프레임워크 팩(<code>frameworks/*</code>)별 기준에 자동 매핑한 결과입니다. 카드를 클릭하면 통제항목별 상세 판정표를 바로 확인할 수 있습니다.
               </p>
             </div>
+            <button
+              type="button"
+              className={`btn btn-sm ${showBaseline ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => {
+                if (!showBaseline && baselineIds.length === 0) {
+                  setBaselineIds(frameworks.map((f) => f.id));
+                }
+                setShowBaseline((v) => !v);
+              }}
+            >
+              {showBaseline ? '통합 최강 기준선 닫기' : '통합 최강 기준선 비교'}
+            </button>
           </div>
           <div
             style={{
@@ -274,17 +409,33 @@ export const Dashboard: React.FC<DashboardProps> = ({
           >
             {frameworks.map((fw) => {
               const s = fw.summary;
+              const isSelected = selectedFrameworkId === fw.id;
               return (
                 <div
                   key={fw.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setFwFilterStatus('ALL');
+                    setSelectedFrameworkId((prev) => (prev === fw.id ? null : fw.id));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setFwFilterStatus('ALL');
+                      setSelectedFrameworkId((prev) => (prev === fw.id ? null : fw.id));
+                    }
+                  }}
                   style={{
-                    border: '1px solid #e2e8f0',
+                    border: isSelected ? '2px solid #2563eb' : '1px solid #e2e8f0',
                     borderRadius: 10,
                     padding: 14,
-                    background: fw.isDefault ? '#f8fafc' : '#ffffff',
+                    background: isSelected ? '#eff6ff' : fw.isDefault ? '#f8fafc' : '#ffffff',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 8,
+                    cursor: 'pointer',
+                    transition: 'border-color 0.15s ease, background 0.15s ease',
                   }}
                 >
                   <div className="flex-between">
@@ -300,6 +451,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   {s && (
                     <div className="btn-row" style={{ gap: 6, flexWrap: 'wrap' }}>
                       <span className="badge badge-pass tabular">충족 {s.passCount}</span>
+                      {s.warnCount > 0 && <span className="badge badge-warn tabular">임박 {s.warnCount}</span>}
                       <span className="badge badge-fail tabular">미충족 {s.failCount + s.partialCount}</span>
                       <span className="badge badge-unknown tabular">판정불가 {s.unknownCount}</span>
                       <span className="badge badge-na tabular">전체 {s.totalControls}</span>
@@ -308,23 +460,315 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <div className="btn-row" style={{ marginTop: 4 }}>
                     <button
                       type="button"
-                      className="btn btn-sm btn-outline"
-                      onClick={() => void api.downloadFrameworkReport(fw.id, 'md')}
+                      className={`btn btn-sm ${isSelected ? 'btn-primary' : 'btn-outline'}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setFwFilterStatus('ALL');
+                        setSelectedFrameworkId((prev) => (prev === fw.id ? null : fw.id));
+                      }}
                     >
-                      <Download size={13} /> 리포트 (MD)
+                      <Eye size={13} /> {isSelected ? '상세 닫기' : '상세 보기'}
                     </button>
                     <button
                       type="button"
                       className="btn btn-sm btn-outline"
-                      onClick={() => void api.downloadFrameworkReport(fw.id, 'json')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void api.downloadFrameworkReport(fw.id, 'md');
+                      }}
+                    >
+                      <Download size={13} /> MD
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void api.downloadFrameworkReport(fw.id, 'json');
+                      }}
                     >
                       <Download size={13} /> JSON
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline"
+                      title="통제별 폴더로 묶인 복호화 증적 ZIP + 색인 리포트 + SHA-256 매니페스트"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void api.downloadFrameworkBinderZip(fw.id);
+                      }}
+                    >
+                      <Download size={13} /> 증적 ZIP
                     </button>
                   </div>
                 </div>
               );
             })}
           </div>
+
+          {/* 통합 최강 기준선(Unified Strictest Baseline) 패널 */}
+          {showBaseline && (
+            <div style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid #e2e8f0' }} className="stack-md">
+              <div className="flex-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <h4 style={{ margin: 0 }}>
+                    통합 최강 기준선 (Unified Strictest Baseline)
+                    {baseline && (
+                      <>
+                        {' '}
+                        <span className="badge badge-pass tabular">충족률 {baseline.readinessRate}%</span>{' '}
+                        {baseline.divergentCount > 0 && (
+                          <span className="badge badge-warn tabular">인증별 임계치 상이 {baseline.divergentCount}건</span>
+                        )}
+                      </>
+                    )}
+                  </h4>
+                  <p className="text-xs text-muted" style={{ margin: '4px 0 0' }}>
+                    선택한 인증들을 한 번에 모두 통과하기 위해 필요한 팩트별 가장 엄격한 목표 기준을 자동 합성합니다.
+                  </p>
+                </div>
+                <label className="text-xs" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={baselineOnlyDivergent}
+                    onChange={(e) => setBaselineOnlyDivergent(e.target.checked)}
+                  />
+                  인증별 기준 상이(충돌) 항목만 보기
+                </label>
+              </div>
+
+              <div className="btn-row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                {frameworks.map((fw) => {
+                  const active = baselineIds.includes(fw.id);
+                  return (
+                    <button
+                      key={fw.id}
+                      type="button"
+                      className={`btn btn-sm ${active ? 'btn-primary' : 'btn-outline'}`}
+                      onClick={() =>
+                        setBaselineIds((prev) => {
+                          if (active) {
+                            return prev.length > 1 ? prev.filter((id) => id !== fw.id) : prev;
+                          }
+                          return [...prev, fw.id];
+                        })
+                      }
+                    >
+                      {fw.shortName}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {baseline && (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>정형 팩트</th>
+                        <th>통합 최강 요구 기준</th>
+                        <th>최강 기준 요구 인증</th>
+                        <th>현재 판정</th>
+                        <th>현재 관측값</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {baseline.items
+                        .filter((it) => !baselineOnlyDivergent || it.hasDivergentThresholds)
+                        .slice(0, 35)
+                        .map((it) => {
+                          const badge = STATUS_BADGE[it.currentStatus];
+                          return (
+                            <tr key={it.factKey}>
+                              <td>
+                                <strong>{it.label}</strong>
+                                <div className="text-xs text-muted">
+                                  <code>{it.factKey}</code> ({it.allFrameworks.length}개 인증 공통)
+                                </div>
+                              </td>
+                              <td className="tabular text-xs">
+                                <code>
+                                  {it.strictestCondition.op} {JSON.stringify(it.strictestCondition.value)}
+                                </code>
+                                {it.hasDivergentThresholds && (
+                                  <div style={{ marginTop: 3 }}>
+                                    <span className="badge badge-warn">인증별 기준 상이</span>
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <div className="btn-row" style={{ gap: 4, flexWrap: 'wrap' }}>
+                                  {it.drivingFrameworks.map((df) => (
+                                    <span key={df.frameworkId} className="badge badge-na">
+                                      {df.shortName}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td>
+                                <span className={`badge ${badge.cls}`}>{badge.label}</span>
+                              </td>
+                              <td className="text-xs tabular">
+                                {it.observedValue === null || it.observedValue === undefined
+                                  ? '미입력'
+                                  : JSON.stringify(it.observedValue)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 선택한 프레임워크 통제항목 상세 드릴다운 패널 */}
+          {selectedFrameworkId && (
+            <div
+              style={{
+                marginTop: 16,
+                paddingTop: 16,
+                borderTop: '1px solid #e2e8f0',
+              }}
+            >
+              {frameworkLoading && <div className="text-sm text-muted">프레임워크 통제별 상세 판정을 불러오는 중...</div>}
+              {frameworkError && <div className="alert alert-error">{frameworkError}</div>}
+              {frameworkView && !frameworkLoading && (
+                <div className="stack-md">
+                  <div className="flex-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                    <div>
+                      <h4 style={{ margin: 0 }}>
+                        {frameworkView.framework.name}{' '}
+                        <span className="badge badge-na">{frameworkView.framework.version}</span>{' '}
+                        <span className="badge badge-pass tabular">{frameworkView.summary.complianceRate}%</span>
+                      </h4>
+                      <p className="text-xs text-muted" style={{ margin: '4px 0 0' }}>
+                        {frameworkView.framework.description} · 매핑 {frameworkView.summary.mappedControls}/
+                        {frameworkView.summary.totalControls} (적용 {frameworkView.summary.applicableControls} · N/A{' '}
+                        {frameworkView.summary.naCount} · 미매핑 {frameworkView.summary.unmappedCount})
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline"
+                      onClick={() => setSelectedFrameworkId(null)}
+                    >
+                      <X size={14} /> 닫기
+                    </button>
+                  </div>
+
+                  {/* 영역별 요약 바 */}
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                      gap: 10,
+                    }}
+                  >
+                    {frameworkView.domainSummaries.map((d) => (
+                      <div
+                        key={d.domain}
+                        style={{
+                          border: '1px solid #e2e8f0',
+                          borderRadius: 8,
+                          padding: 10,
+                          background: '#f8fafc',
+                        }}
+                      >
+                        <div className="flex-between text-xs">
+                          <strong>{d.domain}</strong>
+                          <strong className="tabular">{d.complianceRate}%</strong>
+                        </div>
+                        <div className="progress-track" style={{ margin: '6px 0' }}>
+                          <div
+                            className="progress-fill"
+                            style={{
+                              width: `${d.complianceRate}%`,
+                              background: d.complianceRate >= 85 ? '#10b981' : d.complianceRate >= 65 ? '#f59e0b' : '#ef4444',
+                            }}
+                          />
+                        </div>
+                        <div className="text-xs text-muted tabular">
+                          충족 {d.pass} · 임박 {d.warn} · 미충족 {d.fail + d.partial} · 판정불가 {d.unknown}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* 상태 필터 */}
+                  <div className="btn-row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                    {[
+                      { key: 'ALL', label: `전체 (${frameworkView.controls.length})` },
+                      {
+                        key: 'ISSUES',
+                        label: `조치 필요 (${frameworkView.summary.failCount + frameworkView.summary.partialCount + frameworkView.summary.warnCount + frameworkView.summary.unknownCount})`,
+                      },
+                      { key: 'FAIL', label: `미충족 (${frameworkView.summary.failCount})` },
+                      { key: 'UNKNOWN', label: `판정불가 (${frameworkView.summary.unknownCount})` },
+                      { key: 'PASS', label: `충족 (${frameworkView.summary.passCount})` },
+                      { key: 'N/A', label: `해당없음 (${frameworkView.summary.naCount})` },
+                    ].map((f) => (
+                      <button
+                        key={f.key}
+                        type="button"
+                        className={`btn btn-sm ${fwFilterStatus === f.key ? 'btn-primary' : 'btn-outline'}`}
+                        onClick={() => setFwFilterStatus(f.key)}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* 통제항목별 상세 표 */}
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th style={{ width: 96 }}>코드</th>
+                          <th style={{ width: 220 }}>통제항목</th>
+                          <th style={{ width: 150 }}>영역</th>
+                          <th style={{ width: 90 }}>상태</th>
+                          <th style={{ width: 160 }}>연계 규칙</th>
+                          <th>판정 근거</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredFrameworkControls.map((ctrl) => {
+                          const badge = FW_STATUS_BADGE[ctrl.status];
+                          return (
+                            <tr key={ctrl.code}>
+                              <td className="tabular">
+                                <code>{ctrl.code}</code>
+                              </td>
+                              <td>
+                                <strong>{ctrl.name}</strong>
+                              </td>
+                              <td className="text-xs text-muted">{ctrl.domain}</td>
+                              <td>
+                                <span className={`badge ${badge.cls}`}>{badge.label}</span>
+                              </td>
+                              <td className="text-xs">
+                                {ctrl.linkedRuleIds.length > 0 ? ctrl.linkedRuleIds.join(', ') : '-'}
+                              </td>
+                              <td className="text-xs text-muted">{ctrl.reasons.join(' / ')}</td>
+                            </tr>
+                          );
+                        })}
+                        {filteredFrameworkControls.length === 0 && (
+                          <tr>
+                            <td colSpan={6} className="text-center text-muted text-sm">
+                              선택한 상태에 해당하는 통제항목이 없습니다.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

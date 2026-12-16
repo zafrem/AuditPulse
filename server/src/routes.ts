@@ -4,7 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { SAMPLES_DIR } from './paths.js';
-import { FACT_SCHEMA, FACT_SCHEMA_VERSION, validatePosturePatch } from './engine/schema.js';
+import { FACT_SCHEMA, FACT_SCHEMA_VERSION, getFactField, validatePosturePatch } from './engine/schema.js';
 import { parseStructuredConfig, runCloudConnectorMock } from './engine/configParser.js';
 import { runDeterministicEvaluation } from './engine/evaluator.js';
 import { readLawMarkdownContent } from './engine/lawSync.js';
@@ -19,22 +19,42 @@ import { buildProvenance } from './engine/provenance.js';
 import { lawGapReportToMarkdown, runLawGapAnalysis } from './engine/lawGapAnalysis.js';
 import { computeCoverage, loadControlMaster } from './engine/controls.js';
 import {
+  buildRuleFrameworkImpactMap,
+  computeUnifiedStrictestBaseline,
   evaluateFrameworkFromRun,
   generateFrameworkMarkdownReport,
   getFrameworkPack,
   listFrameworkPacks,
 } from './engine/frameworks.js';
 import {
+  buildArchitectureAggregation,
+  createArchitectureRequestRecord,
+  generateArchitectureMarkdownReport,
+  validateArchitectureRequestInput,
+  validateArchitectureSubmission,
+} from './engine/architecture.js';
+import {
   evaluateMappedPolicy,
   mapInternalPolicyClauses,
   publishInternalPolicyFrameworkPack,
   SAMPLE_INTERNAL_POLICY_NAME,
   SAMPLE_INTERNAL_POLICY_TEXT,
+  sanitizePolicyClauses,
   type MappedPolicyClause,
 } from './engine/policyMapper.js';
+import {
+  analyzePolicyPortfolio,
+  buildPolicyDocumentFromInput,
+  extractTextFromUploadedPolicy,
+  generatePolicyPortfolioMarkdownReport,
+  publishPortfolioFrameworkPack,
+  runLlmPolicyPortfolioReview,
+  SAMPLE_POLICY_SUITE,
+  type PolicyPortfolioLlmReview,
+} from './engine/policyPortfolio.js';
 import { buildCertificationPackage, generateCertificationExcel, generateCertificationMarkdown } from './reports/certification.js';
 import { OVERRIDE_REASON_CODES, mergeFacts } from './engine/merge.js';
-import type { EvaluationRule, OverrideReasonCode } from './types.js';
+import type { EvaluationRule, OverrideReasonCode, PolicyDocumentRecord } from './types.js';
 import { generatePdfReport } from './reports/pdf.js';
 import { generateCsvReport, generateExcelReport } from './reports/excel.js';
 import { generateJsonReport, generateMarkdownReport } from './reports/text.js';
@@ -43,12 +63,14 @@ import {
   generateContinuousOpsExcel,
   generateContinuousOpsMarkdown,
 } from './reports/continuous.js';
-import { ALL_ROLES, AUDIT_READ_ROLES, COMPLIANCE_ROLES, WRITE_POSTURE_ROLES, actorName, authorize } from './auth.js';
+import { ALL_ROLES, AUDIT_READ_ROLES, COMPLIANCE_ROLES, WRITE_POSTURE_ROLES, actorName, authorize, isProduction } from './auth.js';
 import type { AuditPulseStore } from './db.js';
 import type { ContinuousMonitor } from './scheduler.js';
 import type { AgentManagerCore } from './agentManager.js';
 import { sortAndSummarizeActionItems, syncActionItemsFromEvaluation } from './engine/actions.js';
 import { decryptBuffer, encryptBuffer, isEncryptedPayload, resolveEvidenceKey } from './engine/crypto.js';
+import { buildFrameworkEvidenceBinderZip } from './engine/evidenceBinder.js';
+import { resetSystemData, seedDemoData } from './engine/demoData.js';
 import {
   NotificationDispatcher,
   loadNotificationSettings,
@@ -71,10 +93,50 @@ export function createApiRouter(
 
   // 0. 현재 인증 사용자/역할 조회 (운영 모드 토큰 로그인 UI 연동)
   router.get('/auth/me', authorize(...ALL_ROLES), (req, res) => {
+    const prod = isProduction();
     res.json({
       authEnabled: Boolean(process.env.AUDITPULSE_API_TOKENS?.trim()),
+      isProduction: prod,
+      mockConnectorEnabled: !prod,
+      dataResetEnabled: !prod || process.env.ALLOW_DATA_RESET === 'true',
+      demoSeedEnabled: !prod,
       actor: req.actor ?? { name: 'dev-local', role: 'SYSTEM_ADMIN' },
     });
+  });
+
+  // 0-1. 전체 운영 데이터 초기화 (SYSTEM_ADMIN 전용, 명시적 확인 토큰 필수)
+  router.post('/system/reset', authorize('SYSTEM_ADMIN'), (req, res) => {
+    if (isProduction() && process.env.ALLOW_DATA_RESET !== 'true') {
+      res.status(403).json({
+        message: '운영 환경(NODE_ENV=production)에서는 전체 데이터 초기화가 차단되어 있습니다. (ALLOW_DATA_RESET=true 필요)',
+      });
+      return;
+    }
+    const confirm = (req.body as { confirm?: string } | undefined)?.confirm;
+    if (confirm !== 'RESET_ALL_DATA') {
+      res.status(400).json({
+        message: '초기화를 진행하려면 요청 본문에 { "confirm": "RESET_ALL_DATA" }를 포함해야 합니다.',
+      });
+      return;
+    }
+    const result = resetSystemData(store, monitor, actorName(req));
+    res.json(result);
+  });
+
+  // 0-2. GitHub 버전 관리 데모 데이터셋 적재 (SYSTEM_ADMIN 전용, 운영 환경 차단)
+  router.post('/system/load-demo', authorize('SYSTEM_ADMIN'), async (req, res) => {
+    if (isProduction()) {
+      res.status(403).json({
+        message: '운영 환경(NODE_ENV=production)에서는 데모 데이터 적재가 비활성화되어 있습니다.',
+      });
+      return;
+    }
+    try {
+      const result = await seedDemoData(store, monitor, actorName(req));
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ message: `데모 데이터 적재 실패: ${(err as Error).message}` });
+    }
   });
 
   // 1. 정형 스키마 정의 조회 (UI 동적 렌더링용)
@@ -218,8 +280,14 @@ export function createApiRouter(
     });
   });
 
-  // 5. 읽기 전용 클라우드 커넥터 자동 수집 실행
+  // 5. 읽기 전용 클라우드 커넥터 자동 수집 실행 (개발/시연 전용 Mock; 운영 환경에서는 차단)
   router.post('/posture/connector/cloud', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    if (isProduction()) {
+      res.status(403).json({
+        message: '운영 환경에서는 시뮬레이션(Mock) 클라우드 커넥터를 사용할 수 없습니다. 실수집 에이전트를 연동하세요.',
+      });
+      return;
+    }
     const parsed = runCloudConnectorMock();
     const current = store.getCurrentPosture();
     const merged = mergeFacts(current.facts, parsed.updates, { actor: actorName(req) });
@@ -252,13 +320,22 @@ export function createApiRouter(
   ]);
 
   router.post('/posture/evidence', authorize(...WRITE_POSTURE_ROLES), upload.single('file'), (req, res) => {
-    const { factKey, documentType, approvedDate, renewalCycleDays, owner, fileName: fallbackFileName } = req.body as Record<
-      string,
-      string | undefined
-    >;
+    const {
+      factKey,
+      documentType,
+      approvedDate,
+      renewalCycleDays,
+      owner,
+      fileName: fallbackFileName,
+      periodLabel,
+    } = req.body as Record<string, string | undefined>;
 
     if (!factKey || !approvedDate || !/^\d{4}-\d{2}-\d{2}$/.test(approvedDate)) {
       res.status(400).json({ message: 'factKey 및 승인일(YYYY-MM-DD)은 필수 항목입니다.' });
+      return;
+    }
+    if (!getFactField(factKey)) {
+      res.status(400).json({ message: `정의되지 않은 정형 팩트 키입니다: ${factKey}` });
       return;
     }
 
@@ -270,8 +347,8 @@ export function createApiRouter(
 
     const fileName = req.file?.originalname ?? fallbackFileName ?? `${factKey}_증적_${approvedDate}.pdf`;
     const ext = path.extname(fileName).toLowerCase();
-    if (req.file && ext && !ALLOWED_EVIDENCE_EXTS.has(ext)) {
-      res.status(400).json({ message: `허용되지 않는 증적 파일 확장자입니다: ${ext}` });
+    if (req.file && (!ext || !ALLOWED_EVIDENCE_EXTS.has(ext))) {
+      res.status(400).json({ message: `허용되지 않는 증적 파일 확장자입니다: ${ext || '(확장자 없음)'}` });
       return;
     }
 
@@ -290,21 +367,34 @@ export function createApiRouter(
 
     const current = store.getCurrentPosture();
     const now = new Date().toISOString();
+    const isAdminActor = req.actor?.role === 'SYSTEM_ADMIN' || req.actor?.role === 'COMPLIANCE_ADMIN';
     const evidenceRecord = {
-      id: `ev-${Date.now()}`,
+      id: `ev-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
       factKey,
       fileName,
       documentType: documentType || 'GENERAL_EVIDENCE',
       approvedDate,
       renewalCycleDays: cycleDays,
-      owner: owner || '보안담당자',
+      owner: owner || actorName(req) || '보안담당자',
       sha256,
       uploadedAt: now,
       storedPath: req.file ? storedPath : undefined,
       encrypted,
       mimeType: req.file?.mimetype || 'application/octet-stream',
       fileSize: req.file?.size ?? fileBuffer.length,
+      periodLabel: periodLabel?.trim() || approvedDate.slice(0, 7),
+      reviewStatus: isAdminActor ? ('APPROVED' as const) : ('PENDING' as const),
+      reviewedBy: isAdminActor ? actorName(req) : null,
+      reviewedAt: isAdminActor ? now : null,
+      reviewNote: null,
     };
+
+    // 시계열 다중 증적 저장소에 이력 보존 (기존 posture.evidences에도 최신 유효 증적 유지)
+    store.upsertEvidenceItem(evidenceRecord);
+    const activeList = store
+      .listEvidenceItems(factKey)
+      .filter((e) => e.reviewStatus !== 'REJECTED');
+    const latestActive = activeList[0] ?? evidenceRecord;
 
     const updatedSnapshot = {
       ...current,
@@ -312,7 +402,7 @@ export function createApiRouter(
       updatedAt: now,
       evidences: {
         ...current.evidences,
-        [factKey]: evidenceRecord,
+        [factKey]: latestActive,
       },
     };
 
@@ -321,11 +411,124 @@ export function createApiRouter(
       actorName(req),
       'EVIDENCE_UPLOADED',
       factKey,
-      `파일=${fileName}, 암호화=${encrypted ? 'AES-256-GCM' : 'METADATA_ONLY'}, 승인일=${approvedDate}, 주기=${cycleDays}일, SHA256=${sha256.slice(0, 12)}`,
+      `id=${evidenceRecord.id}, 파일=${fileName}, 기간=${evidenceRecord.periodLabel}, 검토=${evidenceRecord.reviewStatus}, 암호화=${encrypted ? 'AES-256-GCM' : 'METADATA_ONLY'}, 승인일=${approvedDate}, 주기=${cycleDays}일, SHA256=${sha256.slice(0, 12)}`,
     );
 
     const evaluation = monitor.executeEvaluation('POSTURE_UPDATE', actorName(req));
-    res.json({ evidence: evidenceRecord, posture: updatedSnapshot, evaluation });
+    res.json({ evidence: evidenceRecord, historyCount: activeList.length, posture: updatedSnapshot, evaluation });
+  });
+
+  // 6-2. 시계열 다중 증적 목록 조회 · 개별 다운로드 · 2단계 검토 승인/반려
+  router.get('/evidences', authorize(...ALL_ROLES), (req, res) => {
+    const factKey = typeof req.query.factKey === 'string' && req.query.factKey.trim() ? req.query.factKey.trim() : undefined;
+    const fromVault = store.listEvidenceItems(factKey);
+    const seen = new Set(fromVault.map((e) => e.id));
+    const current = store.getCurrentPosture();
+    const legacy = Object.values(current.evidences ?? {}).filter(
+      (e) => (!factKey || e.factKey === factKey) && !seen.has(e.id),
+    );
+    const items = [...fromVault, ...legacy].sort(
+      (a, b) => b.approvedDate.localeCompare(a.approvedDate) || b.uploadedAt.localeCompare(a.uploadedAt),
+    );
+    const countsByFact: Record<string, number> = {};
+    for (const item of items) {
+      if (item.reviewStatus !== 'REJECTED') {
+        countsByFact[item.factKey] = (countsByFact[item.factKey] ?? 0) + 1;
+      }
+    }
+    res.json({
+      summary: {
+        total: items.length,
+        approved: items.filter((i) => (i.reviewStatus ?? 'APPROVED') === 'APPROVED').length,
+        pending: items.filter((i) => i.reviewStatus === 'PENDING').length,
+        rejected: items.filter((i) => i.reviewStatus === 'REJECTED').length,
+        encryptedFiles: items.filter((i) => Boolean(i.storedPath)).length,
+      },
+      countsByFact,
+      items: items.map(({ storedPath: _hidden, ...safe }) => ({ ...safe, hasFile: Boolean(_hidden) })),
+    });
+  });
+
+  router.get('/evidences/:id/download', authorize(...AUDIT_READ_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const ev =
+      store.getEvidenceItemById(id) ??
+      Object.values(store.getCurrentPosture().evidences ?? {}).find((e) => e.id === id) ??
+      null;
+    if (!ev || !ev.storedPath || !fs.existsSync(ev.storedPath)) {
+      res.status(404).json({ message: '저장된 증적 파일을 찾을 수 없습니다.' });
+      return;
+    }
+    try {
+      const rawOnDisk = fs.readFileSync(ev.storedPath);
+      const plaintext =
+        ev.encrypted || isEncryptedPayload(rawOnDisk)
+          ? decryptBuffer(rawOnDisk, resolveEvidenceKey(store.dataDir))
+          : rawOnDisk;
+      const actualHash = crypto.createHash('sha256').update(plaintext).digest('hex');
+      if (actualHash !== ev.sha256) {
+        store.addAuditLog(actorName(req), 'EVIDENCE_TAMPER_DETECTED', ev.factKey, `id=${ev.id}`);
+        res.status(500).json({ message: '증적 파일 무결성(SHA-256) 검증에 실패했습니다.' });
+        return;
+      }
+      store.addAuditLog(actorName(req), 'EVIDENCE_DOWNLOADED', ev.factKey, `id=${ev.id}, 파일=${ev.fileName}`);
+      const safeName = ev.fileName.replace(/["\r\n]/g, '_');
+      res.setHeader('Content-Type', ev.mimeType || 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+      res.send(plaintext);
+    } catch (err) {
+      res.status(500).json({ message: `증적 복호화 실패: ${(err as Error).message}` });
+    }
+  });
+
+  router.patch('/evidences/:id/review', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const ev = store.getEvidenceItemById(id);
+    if (!ev) {
+      res.status(404).json({ message: '증적 이력을 찾을 수 없습니다.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { reviewStatus?: string; reviewNote?: string };
+    const nextStatus = String(body.reviewStatus ?? '').toUpperCase();
+    if (nextStatus !== 'APPROVED' && nextStatus !== 'REJECTED') {
+      res.status(400).json({ message: 'reviewStatus는 APPROVED 또는 REJECTED 여야 합니다.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const updated = {
+      ...ev,
+      reviewStatus: nextStatus as 'APPROVED' | 'REJECTED',
+      reviewedBy: actorName(req),
+      reviewedAt: now,
+      reviewNote: typeof body.reviewNote === 'string' ? body.reviewNote.trim().slice(0, 300) : null,
+    };
+    store.upsertEvidenceItem(updated);
+
+    // 최신 유효 증적으로 posture.evidences 동기화
+    const current = store.getCurrentPosture();
+    const activeList = store.listEvidenceItems(ev.factKey).filter((e) => e.reviewStatus !== 'REJECTED');
+    const nextEvidences = { ...current.evidences };
+    if (activeList.length > 0) {
+      nextEvidences[ev.factKey] = activeList[0];
+    } else {
+      delete nextEvidences[ev.factKey];
+    }
+    const updatedSnapshot = {
+      ...current,
+      id: `posture-${Date.now()}`,
+      updatedAt: now,
+      evidences: nextEvidences,
+    };
+    store.savePostureSnapshot(updatedSnapshot);
+    store.addAuditLog(
+      actorName(req),
+      nextStatus === 'APPROVED' ? 'EVIDENCE_APPROVED' : 'EVIDENCE_REJECTED',
+      ev.factKey,
+      `id=${ev.id}, note=${updated.reviewNote ?? '-'}`,
+    );
+    const evaluation = monitor.executeEvaluation('POSTURE_UPDATE', actorName(req));
+    res.json({ evidence: updated, evaluation });
   });
 
   // 6-1. 암호화 저장된 증적 파일 복호화·무결성 검증 후 다운로드 (NFR-SEC-001)
@@ -421,8 +624,9 @@ export function createApiRouter(
   router.get('/frameworks', authorize(...ALL_ROLES), (_req, res) => {
     const packs = listFrameworkPacks();
     const latest = store.getLatestEvaluationRun();
+    const posture = latest ? store.getCurrentPosture() : undefined;
     const frameworks = packs.map((pack) => {
-      const projection = latest ? evaluateFrameworkFromRun(pack, latest) : null;
+      const projection = latest ? evaluateFrameworkFromRun(pack, latest, posture) : null;
       return {
         id: pack.manifest.id,
         name: pack.manifest.name,
@@ -440,6 +644,32 @@ export function createApiRouter(
     res.json({ frameworks });
   });
 
+  // 8-2a. 통합 최강 기준선(Unified Strictest Baseline): 선택한 여러 인증을 한 번에 통과하기 위한 팩트별 최강 목표 임계치 합성
+  router.get('/frameworks/baseline', authorize(...ALL_ROLES), (req, res) => {
+    const allPacks = listFrameworkPacks();
+    const rawIds = typeof req.query.ids === 'string' ? req.query.ids.trim() : '';
+    const requestedIds = rawIds
+      ? rawIds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+    const selectedPacks =
+      requestedIds.length > 0
+        ? allPacks.filter((p) => requestedIds.includes(p.manifest.id))
+        : allPacks;
+    if (selectedPacks.length === 0) {
+      res.status(404).json({ message: '선택한 프레임워크 팩을 찾을 수 없습니다.' });
+      return;
+    }
+    const baseline = computeUnifiedStrictestBaseline(
+      selectedPacks,
+      store.getAllRules(),
+      store.getCurrentPosture(),
+    );
+    res.json(baseline);
+  });
+
   router.get('/frameworks/:id/evaluate', authorize(...ALL_ROLES), (req, res) => {
     const pack = getFrameworkPack(String(req.params.id));
     if (!pack) {
@@ -451,7 +681,7 @@ export function createApiRouter(
       res.status(404).json({ message: '평가 결과가 없습니다.' });
       return;
     }
-    res.json(evaluateFrameworkFromRun(pack, latest));
+    res.json(evaluateFrameworkFromRun(pack, latest, store.getCurrentPosture()));
   });
 
   router.get('/frameworks/:id/report', authorize(...ALL_ROLES), (req, res) => {
@@ -465,7 +695,7 @@ export function createApiRouter(
       res.status(404).json({ message: '리포트를 생성할 평가 결과가 없습니다.' });
       return;
     }
-    const view = evaluateFrameworkFromRun(pack, latest);
+    const view = evaluateFrameworkFromRun(pack, latest, store.getCurrentPosture());
     const provenance = buildProvenance(store, latest);
     const format = String(req.query.format ?? 'md').toLowerCase();
     const baseName = `AuditPulse-${pack.manifest.id}-${latest.id}`;
@@ -486,6 +716,39 @@ export function createApiRouter(
     res.status(400).json({ message: '지원 포맷: md, json' });
   });
 
+  // 8-2b-zip. 범용 멀티 프레임워크 증적 바인더 ZIP (통제별 폴더 + 복호화·무결성 검증 증적 + 색인 리포트 + SHA-256 매니페스트)
+  router.get('/frameworks/:id/binder.zip', authorize(...AUDIT_READ_ROLES), (req, res) => {
+    const pack = getFrameworkPack(String(req.params.id));
+    if (!pack) {
+      res.status(404).json({ message: `프레임워크 팩을 찾을 수 없습니다: ${req.params.id}` });
+      return;
+    }
+    const latest = store.getLatestEvaluationRun();
+    if (!latest) {
+      res.status(404).json({ message: '바인더를 생성할 평가 결과가 없습니다.' });
+      return;
+    }
+    const { zipBuffer, fileCount } = buildFrameworkEvidenceBinderZip({
+      pack,
+      run: latest,
+      posture: store.getCurrentPosture(),
+      rules: store.getAllRules(),
+      evidenceHistory: store.listEvidenceItems(),
+      dataDir: store.dataDir,
+      provenance: buildProvenance(store, latest),
+    });
+    const baseName = `AuditPulse-${pack.manifest.id}-binder-${new Date().toISOString().slice(0, 10)}.zip`;
+    store.addAuditLog(
+      actorName(req),
+      'FRAMEWORK_BINDER_EXPORTED',
+      pack.manifest.id,
+      `eval=${latest.id}, files=${fileCount}`,
+    );
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${baseName}"`);
+    res.send(zipBuffer);
+  });
+
   // 8-2b. 사내 보안정책 매핑 · 비교분석 워크벤치 (Claude LLM 해석 + 휴리스틱 폴백 + 결정론적 대조)
   interface StoredPolicyMapping {
     policyName: string;
@@ -504,17 +767,22 @@ export function createApiRouter(
     }
   };
 
+  const isPolicyLlmReady = () => {
+    const s = getRuntimeLlmSettings();
+    return apiKeyPresent() && s.enabled && s.allowCompanyData;
+  };
+
   router.get('/policy-mapper/sample', authorize(...ALL_ROLES), (_req, res) => {
     res.json({
       policyName: SAMPLE_INTERNAL_POLICY_NAME,
       policyText: SAMPLE_INTERNAL_POLICY_TEXT,
-      llmReady: apiKeyPresent() && getRuntimeLlmSettings().enabled,
+      llmReady: isPolicyLlmReady(),
     });
   });
 
   router.get('/policy-mapper/current', authorize(...ALL_ROLES), (_req, res) => {
     const saved = loadStoredPolicyMapping();
-    const llmReady = apiKeyPresent() && getRuntimeLlmSettings().enabled;
+    const llmReady = isPolicyLlmReady();
     if (!saved) {
       res.json({ analysis: null, llmReady });
       return;
@@ -552,8 +820,10 @@ export function createApiRouter(
     }
 
     const rules = store.getAllRules();
+    // 사내 보안정책 원문을 외부 Claude API로 보낼 때도 allowCompanyData 설정을 준수한다.
+    const allowLlm = body.useLlm !== false && getRuntimeLlmSettings().allowCompanyData;
     const { clauses, interpreterMode } = await mapInternalPolicyClauses(policyText, rules, {
-      useLlm: body.useLlm !== false,
+      useLlm: allowLlm,
     });
 
     const stored: StoredPolicyMapping = { policyName, policyText, interpreterMode, clauses };
@@ -572,7 +842,7 @@ export function createApiRouter(
       rules,
       frameworkPacks: listFrameworkPacks(),
     });
-    res.json({ analysis, llmReady: apiKeyPresent() && getRuntimeLlmSettings().enabled });
+    res.json({ analysis, llmReady: isPolicyLlmReady() });
   });
 
   router.put('/policy-mapper/clauses', authorize(...WRITE_POSTURE_ROLES), (req, res) => {
@@ -582,14 +852,21 @@ export function createApiRouter(
       res.status(404).json({ message: '먼저 사내 보안정책 분석을 실행해 주세요.' });
       return;
     }
-    const body = (req.body ?? {}) as { clauses?: MappedPolicyClause[] };
+    const body = (req.body ?? {}) as { clauses?: unknown[] };
     if (!Array.isArray(body.clauses)) {
       res.status(400).json({ message: 'clauses 배열이 필요합니다.' });
       return;
     }
+    const allRules = store.getAllRules();
+    const validRuleIds = new Set(allRules.filter((r) => r.status === 'ACTIVE').map((r) => r.ruleId));
+    const { clauses: sanitizedClauses, errors } = sanitizePolicyClauses(body.clauses, validRuleIds);
+    if (errors.length > 0) {
+      res.status(400).json({ message: '사내 정책 조항 스키마 검증 실패', errors });
+      return;
+    }
     const updated: StoredPolicyMapping = {
       ...saved,
-      clauses: body.clauses.map((c) => ({ ...c, mappedBy: c.mappedBy === 'UNMAPPED' && c.condition ? 'MANUAL' : c.mappedBy })),
+      clauses: sanitizedClauses,
     };
     store.setMeta('internal_policy_mapping', JSON.stringify(updated));
     store.addAuditLog(actorName(req), 'POLICY_MAPPING_UPDATED', saved.policyName, `clauses=${updated.clauses.length}`);
@@ -598,7 +875,7 @@ export function createApiRouter(
       ...updated,
       posture: store.getCurrentPosture(),
       latestRun,
-      rules: store.getAllRules(),
+      rules: allRules,
       frameworkPacks: listFrameworkPacks(),
     });
     res.json({ analysis });
@@ -626,6 +903,225 @@ export function createApiRouter(
       `controls=${published.controlCount}, mappedRules=${published.mappedRuleCount}`,
     );
     res.json({ published, frameworkId: 'internal-policy' });
+  });
+
+  // 8-2c. 다중 사규 임포트 · 자체 충돌/미달/누락 분석 · Claude LLM 심층 의미 분석
+  const loadStoredPortfolioLlmReview = (): PolicyPortfolioLlmReview | null => {
+    const raw = store.getMeta('policy_portfolio_llm_review', '');
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as PolicyPortfolioLlmReview;
+    } catch {
+      return null;
+    }
+  };
+
+  const buildCurrentPortfolio = () =>
+    analyzePolicyPortfolio({
+      documents: store.listPolicyDocuments(),
+      posture: store.getCurrentPosture(),
+      latestRun: store.getLatestEvaluationRun(),
+      rules: store.getAllRules(),
+      frameworkPacks: listFrameworkPacks(),
+      llmReview: loadStoredPortfolioLlmReview(),
+    });
+
+  router.get('/policy-mapper/documents', authorize(...ALL_ROLES), (_req, res) => {
+    const llmSettings = getRuntimeLlmSettings();
+    res.json({
+      portfolio: buildCurrentPortfolio(),
+      llmReady: isPolicyLlmReady(),
+      apiKeyConfigured: apiKeyPresent(),
+      allowCompanyData: llmSettings.allowCompanyData,
+    });
+  });
+
+  router.post(
+    '/policy-mapper/documents/import',
+    authorize(...WRITE_POSTURE_ROLES),
+    upload.array('files', 20),
+    async (req, res) => {
+      const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+      const body = (req.body ?? {}) as {
+        name?: string;
+        category?: string;
+        version?: string;
+        fileName?: string;
+        content?: string;
+        useLlm?: string | boolean;
+      };
+      const wantLlm = body.useLlm !== false && body.useLlm !== 'false';
+      const allowLlm = wantLlm && getRuntimeLlmSettings().allowCompanyData;
+      const rules = store.getAllRules();
+      const imported = [];
+
+      try {
+        if (files.length > 0) {
+          for (const f of files) {
+            const rawText = extractTextFromUploadedPolicy(f.originalname, f.buffer);
+            if (rawText.trim().length < 10) {
+              res.status(400).json({ message: `파일 본문이 너무 짧거나 비어 있습니다: ${f.originalname}` });
+              return;
+            }
+            const baseName =
+              files.length === 1 && typeof body.name === 'string' && body.name.trim()
+                ? body.name.trim()
+                : f.originalname.replace(/\.(md|txt|docx|html|htm)$/i, '');
+            const doc = await buildPolicyDocumentFromInput({
+              name: baseName,
+              category: body.category as PolicyDocumentRecord['category'],
+              version: body.version,
+              fileName: f.originalname,
+              rawText,
+              actor: actorName(req),
+              rules,
+              useLlm: allowLlm,
+            });
+            store.upsertPolicyDocument(doc);
+            imported.push(doc);
+          }
+        } else if (typeof body.content === 'string' && body.content.trim().length >= 10) {
+          const doc = await buildPolicyDocumentFromInput({
+            name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : '임포트 사내 사규',
+            category: body.category as PolicyDocumentRecord['category'],
+            version: body.version,
+            fileName: body.fileName,
+            rawText: body.content,
+            actor: actorName(req),
+            rules,
+            useLlm: allowLlm,
+          });
+          store.upsertPolicyDocument(doc);
+          imported.push(doc);
+        } else {
+          res.status(400).json({ message: '임포트할 사규 파일(.md/.txt/.docx/.html) 또는 10자 이상의 본문(content)이 필요합니다.' });
+          return;
+        }
+      } catch (err) {
+        res.status(400).json({ message: `사규 파일 파싱 실패: ${(err as Error).message}` });
+        return;
+      }
+
+      store.addAuditLog(
+        actorName(req),
+        'POLICY_DOCUMENTS_IMPORTED',
+        imported.map((d) => d.name).join(', ').slice(0, 120),
+        `count=${imported.length}, clauses=${imported.reduce((n, d) => n + d.clauses.length, 0)}`,
+      );
+      res.status(201).json({
+        importedCount: imported.length,
+        imported: imported.map((d) => ({ id: d.id, name: d.name, clauseCount: d.clauses.length, interpreterMode: d.interpreterMode })),
+        portfolio: buildCurrentPortfolio(),
+        llmReady: isPolicyLlmReady(),
+      });
+    },
+  );
+
+  router.post('/policy-mapper/documents/import-samples', authorize(...WRITE_POSTURE_ROLES), async (req, res) => {
+    const rules = store.getAllRules();
+    const existingNames = new Set(store.listPolicyDocuments().map((d) => d.name));
+    let importedCount = 0;
+    for (const sample of SAMPLE_POLICY_SUITE) {
+      if (existingNames.has(sample.name)) continue;
+      const doc = await buildPolicyDocumentFromInput({
+        ...sample,
+        actor: actorName(req),
+        rules,
+        useLlm: false,
+      });
+      store.upsertPolicyDocument(doc);
+      importedCount += 1;
+    }
+    store.addAuditLog(actorName(req), 'POLICY_SAMPLES_IMPORTED', 'sample-suite', `imported=${importedCount}`);
+    res.status(201).json({ importedCount, portfolio: buildCurrentPortfolio(), llmReady: isPolicyLlmReady() });
+  });
+
+  router.delete('/policy-mapper/documents/:id', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const existing = store.getPolicyDocumentById(id);
+    if (!existing || !store.deletePolicyDocument(id)) {
+      res.status(404).json({ message: '사규 문서를 찾을 수 없습니다.' });
+      return;
+    }
+    store.addAuditLog(actorName(req), 'POLICY_DOCUMENT_DELETED', id, existing.name);
+    res.json({ deleted: id, portfolio: buildCurrentPortfolio() });
+  });
+
+  router.post('/policy-mapper/portfolio/llm-review', authorize(...COMPLIANCE_ROLES), async (req, res) => {
+    const settings = getRuntimeLlmSettings();
+    if (!apiKeyPresent() || !settings.enabled) {
+      res.status(409).json({
+        message: 'Claude API 키(ANTHROPIC_API_KEY)가 설정되지 않았거나 LLM 기능이 꺼져 있습니다. [법령·규칙 > LLM 설정]을 확인하세요.',
+      });
+      return;
+    }
+    if (!settings.allowCompanyData) {
+      res.status(409).json({
+        message:
+          '회사 데이터 외부 전송(allowCompanyData)이 비허용 상태입니다. 사규 심층 분석은 이메일·전화번호·내부 IP를 마스킹한 사규 조항을 Claude API로 전송합니다. [법령·규칙] 탭의 LLM 설정에서 allowCompanyData를 켠 뒤 실행하세요.',
+      });
+      return;
+    }
+    const docs = store.listPolicyDocuments();
+    if (docs.length === 0) {
+      res.status(400).json({ message: '먼저 분석할 사규 문서를 1권 이상 임포트하세요.' });
+      return;
+    }
+    try {
+      const llmReview = await runLlmPolicyPortfolioReview({
+        documents: docs,
+        rules: store.getAllRules(),
+        frameworkPacks: listFrameworkPacks(),
+      });
+      store.setMeta('policy_portfolio_llm_review', JSON.stringify(llmReview));
+      store.addAuditLog(
+        actorName(req),
+        'POLICY_PORTFOLIO_LLM_REVIEWED',
+        llmReview.id,
+        `docs=${llmReview.documentCount}, conflicts=${llmReview.semanticConflicts.length}, ambiguities=${llmReview.ambiguities.length}, gaps=${llmReview.semanticGaps.length}`,
+      );
+      res.json({ llmReview, portfolio: buildCurrentPortfolio() });
+    } catch (err) {
+      res.status(502).json({ message: `사규 LLM 심층 분석 실패: ${(err as Error).message}` });
+    }
+  });
+
+  router.post('/policy-mapper/portfolio/publish-pack', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const docs = store.listPolicyDocuments();
+    if (docs.length === 0) {
+      res.status(404).json({ message: '등록할 임포트 사규 문서가 없습니다.' });
+      return;
+    }
+    const published = publishPortfolioFrameworkPack(docs);
+    store.addAuditLog(
+      actorName(req),
+      'INTERNAL_POLICY_PACK_PUBLISHED',
+      'internal-policy',
+      `docs=${docs.length}, controls=${published.controlCount}, mappedRules=${published.mappedRuleCount}`,
+    );
+    res.json({ published, frameworkId: 'internal-policy' });
+  });
+
+  router.get('/policy-mapper/portfolio/report', authorize(...ALL_ROLES), (req, res) => {
+    const portfolio = buildCurrentPortfolio();
+    const latestRun = store.getLatestEvaluationRun();
+    const provenance = latestRun ? buildProvenance(store, latestRun) : undefined;
+    const format = String(req.query.format ?? 'md').toLowerCase();
+    const baseName = `AuditPulse-PolicyPortfolio-${new Date().toISOString().slice(0, 10)}`;
+    store.addAuditLog(actorName(req), 'POLICY_PORTFOLIO_REPORT_EXPORTED', baseName, `format=${format}`);
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.json"`);
+      res.json({ provenance, portfolio });
+      return;
+    }
+    if (format === 'md' || format === 'markdown') {
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.md"`);
+      res.send(generatePolicyPortfolioMarkdownReport(portfolio, provenance));
+      return;
+    }
+    res.status(400).json({ message: '지원 포맷: md, json' });
   });
 
   // 8-3. 상시 점검 운영 리포트 (추이 · 상태 이탈 Drift · 개선과제 · 증적 만료 캘린더 · 에이전트 가동성)
@@ -1009,9 +1505,12 @@ export function createApiRouter(
 
     const posture = store.getCurrentPosture();
     const currentRun = store.getLatestEvaluationRun();
-    const simulatedRules = store
-      .getAllRules()
-      .map((r) => (r.ruleId === proposal.proposedRule.ruleId ? { ...proposal.proposedRule, status: 'ACTIVE' as const } : r));
+    const existingRules = store.getAllRules();
+    const proposedActive = { ...proposal.proposedRule, status: 'ACTIVE' as const };
+    const hasExisting = existingRules.some((r) => r.ruleId === proposal.proposedRule.ruleId);
+    const simulatedRules = hasExisting
+      ? existingRules.map((r) => (r.ruleId === proposal.proposedRule.ruleId ? proposedActive : r))
+      : [...existingRules, proposedActive];
 
     const simulated = runDeterministicEvaluation({
       posture,
@@ -1073,7 +1572,11 @@ export function createApiRouter(
     };
     store.saveProposal(updatedProposal);
 
-    const newRulesetVer = `2026.${Date.now().toString().slice(-4)}`;
+    const currentRulesetVer = store.getMeta('ruleset_version', `${now.slice(0, 4)}.1.0`);
+    const verMatch = /^(\d+\.\d+)\.(\d+)$/.exec(currentRulesetVer);
+    const newRulesetVer = verMatch
+      ? `${verMatch[1]}.${Number(verMatch[2]) + 1}`
+      : `${now.slice(0, 4)}.1.1`;
     store.setMeta('ruleset_version', newRulesetVer);
     store.addAuditLog(
       actorName(req),
@@ -1236,13 +1739,15 @@ export function createApiRouter(
     });
   });
 
-  // 18. 개선 과제 (Action Items, FR-EVL-006)
+  // 18. 개선 과제 (Action Items, FR-EVL-006) — 멀티 프레임워크 동시 영향(impactedFrameworks) 포함
+  const getImpactMap = () => buildRuleFrameworkImpactMap(listFrameworkPacks(), store.getAllRules());
+
   router.get('/actions', authorize(...ALL_ROLES), (_req, res) => {
     const latest = store.getLatestEvaluationRun();
     if (latest && store.listActionItems().length === 0) {
       syncActionItemsFromEvaluation(store, latest);
     }
-    res.json(sortAndSummarizeActionItems(store.listActionItems()));
+    res.json(sortAndSummarizeActionItems(store.listActionItems(), undefined, getImpactMap()));
   });
 
   router.post('/actions/sync', authorize(...COMPLIANCE_ROLES), (req, res) => {
@@ -1258,7 +1763,7 @@ export function createApiRouter(
       latest.id,
       `생성=${syncResult.created}, 재오픈=${syncResult.reopened}, 자동해소=${syncResult.autoResolved}`,
     );
-    res.json({ syncResult, ...sortAndSummarizeActionItems(store.listActionItems()) });
+    res.json({ syncResult, ...sortAndSummarizeActionItems(store.listActionItems(), undefined, getImpactMap()) });
   });
 
   router.patch('/actions/:id', authorize(...WRITE_POSTURE_ROLES), (req, res) => {
@@ -1301,7 +1806,174 @@ export function createApiRouter(
       updated.id,
       `rule=${updated.ruleId}, status=${updated.status}, assignee=${updated.assignee}, due=${updated.dueDate}`,
     );
-    res.json({ item: updated, ...sortAndSummarizeActionItems(store.listActionItems()) });
+    res.json({ item: updated, ...sortAndSummarizeActionItems(store.listActionItems(), undefined, getImpactMap()) });
+  });
+
+  // 18-1. 도메인팀 아키텍처 · 개인정보 흐름 요청 및 취합 (Domain Architecture Intake)
+  router.get('/architecture/requests', authorize(...ALL_ROLES), (_req, res) => {
+    const requests = store.listArchitectureRequests();
+    const aggregation = buildArchitectureAggregation(requests);
+    res.json({ requests, aggregation });
+  });
+
+  router.post('/architecture/requests', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const parsed = validateArchitectureRequestInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    const record = createArchitectureRequestRecord(parsed.value, actorName(req));
+    store.upsertArchitectureRequest(record);
+    store.addAuditLog(
+      actorName(req),
+      'ARCH_REQUEST_CREATED',
+      record.id,
+      `team=${record.domainTeam}, owner=${record.owner}, due=${record.dueDate}, frameworks=${record.targetFrameworks.join(',')}`,
+    );
+    const requests = store.listArchitectureRequests();
+    res.status(201).json({ request: record, requests, aggregation: buildArchitectureAggregation(requests) });
+  });
+
+  router.post('/architecture/requests/:id/submit', authorize(...WRITE_POSTURE_ROLES), (req, res) => {
+    const existing = store.getArchitectureRequestById(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ message: '아키텍처 확인 요청을 찾을 수 없습니다.' });
+      return;
+    }
+    const parsed = validateArchitectureSubmission(req.body, actorName(req));
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    const now = new Date().toISOString();
+    const updated = {
+      ...existing,
+      status: 'SUBMITTED' as const,
+      updatedAt: now,
+      submission: parsed.value,
+      reviewNote: null,
+    };
+    store.upsertArchitectureRequest(updated);
+    store.addAuditLog(
+      actorName(req),
+      'ARCH_SUBMISSION_RECEIVED',
+      updated.id,
+      `team=${updated.domainTeam}, service=${parsed.value.serviceName}, components=${parsed.value.components.length}, flows=${parsed.value.dataFlows.length}, vendors=${parsed.value.externalVendors.length}`,
+    );
+    const requests = store.listArchitectureRequests();
+    res.json({ request: updated, requests, aggregation: buildArchitectureAggregation(requests) });
+  });
+
+  router.post('/architecture/requests/:id/review', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const existing = store.getArchitectureRequestById(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ message: '아키텍처 확인 요청을 찾을 수 없습니다.' });
+      return;
+    }
+    if (!existing.submission) {
+      res.status(409).json({ message: '도메인팀이 아직 아키텍처 명세를 제출하지 않아 검토할 수 없습니다.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { decision?: string; note?: string; syncToInventory?: boolean };
+    const decision = String(body.decision ?? '').toUpperCase();
+    if (decision !== 'APPROVE' && decision !== 'REQUEST_CHANGES') {
+      res.status(400).json({ message: 'decision은 APPROVE 또는 REQUEST_CHANGES 여야 합니다.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const nextStatus = decision === 'APPROVE' ? ('APPROVED' as const) : ('CHANGES_REQUESTED' as const);
+    const reviewNote =
+      typeof body.note === 'string' && body.note.trim()
+        ? body.note.trim().slice(0, 500)
+        : decision === 'APPROVE'
+          ? '보안팀 검토 후 승인 완료'
+          : '아키텍처·개인정보 흐름 세부 항목 보완 필요';
+
+    const updated = {
+      ...existing,
+      status: nextStatus,
+      updatedAt: now,
+      reviewedBy: actorName(req),
+      reviewedAt: now,
+      reviewNote,
+    };
+    store.upsertArchitectureRequest(updated);
+
+    let syncedInventoryCount = 0;
+    if (decision === 'APPROVE' && body.syncToInventory !== false) {
+      const existingNames = new Set(store.listInventory().map((s) => s.name.toLowerCase()));
+      const sub = existing.submission;
+      for (const comp of sub.components) {
+        const sysName = `${sub.serviceName}-${comp.name}`;
+        if (existingNames.has(sysName.toLowerCase())) continue;
+        const sysType = comp.role === 'DB' || comp.role === 'CACHE' ? 'DATABASE' : comp.role === 'WEB' || comp.role === 'API' ? 'WEB_APP' : 'OTHER';
+        try {
+          store.saveInventorySystem({
+            name: sysName,
+            type: sysType,
+            environment: 'PROD',
+            owner: existing.owner,
+            hasPersonalData: comp.storesPersonalData,
+            note: `[아키텍처 취합 승인] ${existing.domainTeam} / ${comp.techStack || comp.role}`,
+          });
+          existingNames.add(sysName.toLowerCase());
+          syncedInventoryCount += 1;
+        } catch {
+          // 이름 충돌 시 건너뜀
+        }
+      }
+    }
+
+    store.addAuditLog(
+      actorName(req),
+      decision === 'APPROVE' ? 'ARCH_SUBMISSION_APPROVED' : 'ARCH_CHANGES_REQUESTED',
+      updated.id,
+      `team=${updated.domainTeam}, service=${existing.submission.serviceName}, syncedInventory=${syncedInventoryCount}`,
+    );
+
+    const requests = store.listArchitectureRequests();
+    res.json({
+      request: updated,
+      syncedInventoryCount,
+      requests,
+      aggregation: buildArchitectureAggregation(requests),
+    });
+  });
+
+  router.delete('/architecture/requests/:id', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const existing = store.getArchitectureRequestById(id);
+    if (!existing || !store.deleteArchitectureRequest(id)) {
+      res.status(404).json({ message: '아키텍처 확인 요청을 찾을 수 없습니다.' });
+      return;
+    }
+    store.addAuditLog(actorName(req), 'ARCH_REQUEST_DELETED', id, `${existing.domainTeam} / ${existing.title}`);
+    const requests = store.listArchitectureRequests();
+    res.json({ deleted: id, requests, aggregation: buildArchitectureAggregation(requests) });
+  });
+
+  router.get('/architecture/report', authorize(...ALL_ROLES), (req, res) => {
+    const requests = store.listArchitectureRequests();
+    const aggregation = buildArchitectureAggregation(requests);
+    const latestRun = store.getLatestEvaluationRun();
+    const provenance = latestRun ? buildProvenance(store, latestRun) : undefined;
+    const format = String(req.query.format ?? 'md').toLowerCase();
+    const baseName = `AuditPulse-Architecture-${new Date().toISOString().slice(0, 10)}`;
+    store.addAuditLog(actorName(req), 'ARCH_REPORT_EXPORTED', baseName, `format=${format}, requests=${requests.length}`);
+
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.json"`);
+      res.json({ provenance, requests, aggregation });
+      return;
+    }
+    if (format === 'md' || format === 'markdown') {
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.md"`);
+      res.send(generateArchitectureMarkdownReport(aggregation, requests, provenance));
+      return;
+    }
+    res.status(400).json({ message: '지원 포맷: md, json' });
   });
 
   // 19. 외부 알림(Slack / Webhook) 및 정기 리포트 발송 설정·이력 (FR-INP-007, FR-RPT-005)

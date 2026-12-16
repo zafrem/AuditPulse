@@ -102,6 +102,13 @@ export class ContinuousMonitor {
     return this.getStatus();
   }
 
+  public resetAfterDataWipe(): void {
+    this.enabled = false;
+    this.lastRunAt = null;
+    this.totalRuns = 0;
+    this.scheduleNext();
+  }
+
   public getStatus(): SchedulerStatus {
     return {
       enabled: this.enabled,

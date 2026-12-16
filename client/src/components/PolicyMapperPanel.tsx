@@ -9,6 +9,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../api';
+import { PolicyPortfolioView } from './PolicyPortfolioView';
 import type {
   EvaluatedPolicyClause,
   FactFieldDefinition,
@@ -39,6 +40,7 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
 };
 
 export const PolicyMapperPanel: React.FC<PolicyMapperPanelProps> = ({ schema, onPackPublished }) => {
+  const [mode, setMode] = useState<'portfolio' | 'single'>('portfolio');
   const [policyName, setPolicyName] = useState('사내 정보보호 기준선 정책');
   const [policyText, setPolicyText] = useState('');
   const [useLlm, setUseLlm] = useState(true);
@@ -178,6 +180,28 @@ export const PolicyMapperPanel: React.FC<PolicyMapperPanelProps> = ({ schema, on
 
   return (
     <div className="stack-lg">
+      {/* 모드 전환: 다중 사규 임포트·충돌/부족 LLM 심층 분석 vs 단일 정책 조항별 편집 */}
+      <div className="btn-row" style={{ gap: 8 }}>
+        <button
+          type="button"
+          className={`btn btn-sm ${mode === 'portfolio' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setMode('portfolio')}
+        >
+          다중 사규 임포트 · 충돌/부족 LLM 분석
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${mode === 'single' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setMode('single')}
+        >
+          단일 정책 조항별 정형 편집기
+        </button>
+      </div>
+
+      {mode === 'portfolio' && <PolicyPortfolioView onPackPublished={onPackPublished} />}
+
+      {mode === 'single' && (
+        <>
       {/* 1. 정책 입력 & 해석 실행 카드 */}
       <div className="card">
         <div className="flex-between" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
@@ -215,9 +239,9 @@ export const PolicyMapperPanel: React.FC<PolicyMapperPanelProps> = ({ schema, on
               <span>
                 Claude LLM 해석 우선 사용 (
                 {llmReady ? (
-                  <strong className="text-pass">API 키 준비됨</strong>
+                  <strong className="text-pass">API 키 · 데이터 전송 허용됨</strong>
                 ) : (
-                  <span className="text-muted">키 미설정 → 로컬 휴리스틱 폴백</span>
+                  <span className="text-muted">키 미설정 또는 회사 데이터 전송 비허용 → 로컬 휴리스틱 폴백</span>
                 )}
                 )
               </span>
@@ -494,6 +518,8 @@ export const PolicyMapperPanel: React.FC<PolicyMapperPanelProps> = ({ schema, on
               </div>
             </div>
           )}
+        </>
+      )}
         </>
       )}
     </div>

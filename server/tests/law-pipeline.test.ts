@@ -787,6 +787,7 @@ test('외부 알림(Slack/Webhook): 설정 검증, DRY_RUN, 실제 발송(Mock f
   const {
     NotificationDispatcher,
     buildNotificationPayload,
+    loadNotificationSettings,
     saveNotificationSettings,
   } = await import('../src/engine/notifications.js');
   const { runDeterministicEvaluation } = await import('../src/engine/evaluator.js');
@@ -797,6 +798,9 @@ test('외부 알림(Slack/Webhook): 설정 검증, DRY_RUN, 실제 발송(Mock f
 
     // 잘못된 URL 차단
     assert.throws(() => saveNotificationSettings(store, { webhookUrl: 'ftp://bad.example' }));
+    assert.throws(() => saveNotificationSettings(store, { webhookUrl: 'http://127.0.0.1:8080/hook' }));
+    assert.throws(() => saveNotificationSettings(store, { webhookUrl: 'http://169.254.169.254/latest/meta-data/' }));
+    assert.throws(() => saveNotificationSettings(store, { webhookUrl: 'http://10.0.0.5/internal' }));
 
     // URL 미설정 시 DRY_RUN 기록
     saveNotificationSettings(store, { enabled: true, channelType: 'SLACK', webhookUrl: '' });
@@ -831,6 +835,10 @@ test('외부 알림(Slack/Webhook): 설정 검증, DRY_RUN, 실제 발송(Mock f
       channelType: 'WEBHOOK',
       webhookUrl: 'https://hooks.example.test/auditpulse',
     });
+    const rawMeta = store.getMeta('notification_settings', '');
+    assert.ok(!rawMeta.includes('https://hooks.example.test/auditpulse'), 'Webhook URL은 DB에 평문 저장되면 안 됨');
+    assert.ok(rawMeta.includes('APENC1:'), 'Webhook URL은 AES-256-GCM(APENC1:)으로 암호화 저장되어야 함');
+    assert.equal(loadNotificationSettings(store).webhookUrl, 'https://hooks.example.test/auditpulse');
     const sent1 = await dispatcher.dispatch({
       eventType: 'AGENT_OFFLINE',
       title: '오프라인',

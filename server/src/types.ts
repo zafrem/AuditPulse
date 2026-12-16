@@ -61,6 +61,8 @@ export interface FactEntry {
   override?: FactOverride;
 }
 
+export type EvidenceReviewStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
 export interface EvidenceRecord {
   id: string;
   factKey: string;
@@ -75,6 +77,11 @@ export interface EvidenceRecord {
   encrypted?: boolean;
   mimeType?: string;
   fileSize?: number;
+  periodLabel?: string; // 예: 2026-01, 2026-Q1 (시계열 다중 증적 구분)
+  reviewStatus?: EvidenceReviewStatus;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  reviewNote?: string | null;
 }
 
 export interface PostureSnapshot {
@@ -432,4 +439,116 @@ export interface NotificationDeliveryRecord {
   httpStatus: number | null;
   errorMessage: string | null;
   sentAt: string;
+}
+
+// === 도메인팀 아키텍처 · 개인정보 흐름 요청 및 취합 (Domain Architecture Intake) ===
+
+export type ArchitectureRequestStatus = 'REQUESTED' | 'SUBMITTED' | 'CHANGES_REQUESTED' | 'APPROVED';
+export type ArchitectureNetworkZone = 'PUBLIC_DMZ' | 'PRIVATE_VPC' | 'INTERNAL_CORP' | 'HYBRID';
+export type ArchitectureComponentRole = 'WEB' | 'API' | 'DB' | 'CACHE' | 'QUEUE' | 'STORAGE' | 'BATCH' | 'OTHER';
+export type DataFlowLegalBasis =
+  | 'CONSENT'
+  | 'CONTRACT'
+  | 'LEGAL_OBLIGATION'
+  | 'ENTRUSTMENT'
+  | 'THIRD_PARTY'
+  | 'NONE';
+
+export interface ArchitectureComponent {
+  name: string;
+  role: ArchitectureComponentRole;
+  techStack: string;
+  storesPersonalData: boolean;
+  encryptedAtRest: boolean;
+}
+
+export interface ArchitectureDataFlow {
+  source: string;
+  target: string;
+  protocol: string;
+  dataTypes: string[];
+  containsPersonalData: boolean;
+  legalBasis: DataFlowLegalBasis;
+  crossBorder: boolean;
+  retentionPeriod: string;
+}
+
+export interface ArchitectureExternalVendor {
+  vendorName: string;
+  purpose: string;
+  dataShared: string;
+  contractReviewed: boolean;
+  crossBorderCountry: string;
+}
+
+export interface ArchitectureCiaRating {
+  confidentiality: 1 | 2 | 3;
+  integrity: 1 | 2 | 3;
+  availability: 1 | 2 | 3;
+}
+
+export interface ArchitectureSubmission {
+  serviceName: string;
+  inCertificationScope: boolean;
+  networkZone: ArchitectureNetworkZone;
+  ciaRating: ArchitectureCiaRating;
+  components: ArchitectureComponent[];
+  dataFlows: ArchitectureDataFlow[];
+  externalVendors: ArchitectureExternalVendor[];
+  diagramNotes: string;
+  submittedBy: string;
+  submittedAt: string;
+}
+
+export interface ArchitectureRequestRecord {
+  id: string;
+  title: string;
+  domainTeam: string;
+  owner: string;
+  dueDate: string; // YYYY-MM-DD
+  targetFrameworks: string[];
+  targetSystemIds: string[];
+  requestNote: string;
+  status: ArchitectureRequestStatus;
+  requestedBy: string;
+  requestedAt: string;
+  updatedAt: string;
+  submission: ArchitectureSubmission | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  reviewNote: string | null;
+}
+
+// === 다중 사규 임포트 및 충돌·누락 분석 (Multi-Document Policy Library) ===
+
+export type PolicyDocumentCategory =
+  | 'SECURITY_POLICY'
+  | 'PRIVACY_PLAN'
+  | 'INFRA_STANDARD'
+  | 'DEV_GUIDELINE'
+  | 'HR_OPERATIONS'
+  | 'OTHER';
+
+export interface PolicyDocumentRecord {
+  id: string;
+  name: string;
+  category: PolicyDocumentCategory;
+  version: string;
+  fileName: string;
+  rawText: string;
+  sha256: string;
+  interpreterMode: 'CLAUDE_LLM' | 'HEURISTIC' | 'HYBRID';
+  clauses: Array<{
+    clauseId: string;
+    title: string;
+    text: string;
+    mappedBy: 'CLAUDE_LLM' | 'HEURISTIC' | 'MANUAL' | 'UNMAPPED';
+    condition: ConditionClause | null;
+    matchedRuleIds: string[];
+    strictness: 'STRICTER' | 'ALIGNED' | 'WEAKER' | 'CUSTOM';
+    rationale: string;
+  }>;
+  importedBy: string;
+  importedAt: string;
+  updatedAt: string;
 }

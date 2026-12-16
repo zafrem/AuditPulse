@@ -116,6 +116,38 @@ function evaluateClause(
   return { passed, missing: false, observed, source, detail, quality };
 }
 
+/**
+ * 단일 정형 조건 절을 결정론적으로 평가한다 (신선도 검증 포함).
+ * 사내 보안정책 대조(policyMapper) 및 커스텀 조건 기반 프레임워크 팩 평가에서 공용으로 사용한다.
+ */
+export function evaluateSingleCondition(
+  clause: ConditionClause,
+  posture: PostureSnapshot,
+  referenceDate = new Date(),
+): {
+  status: 'PASS' | 'FAIL' | 'UNKNOWN';
+  observedValue: unknown;
+  observedSource: InputSource | null;
+  detail: string;
+} {
+  const entry = posture.facts[clause.fact];
+  const res = evaluateClause(clause, posture.facts, referenceDate);
+  if (res.missing) {
+    return {
+      status: 'UNKNOWN',
+      observedValue: res.observed,
+      observedSource: entry ? res.source : null,
+      detail: res.detail,
+    };
+  }
+  return {
+    status: res.passed ? 'PASS' : 'FAIL',
+    observedValue: res.observed,
+    observedSource: res.source,
+    detail: res.detail,
+  };
+}
+
 function evaluateGroup(
   group: ConditionGroup,
   facts: PostureSnapshot['facts'],

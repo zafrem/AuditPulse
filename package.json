@@ -19,7 +19,8 @@
     "build": "npm --workspace=client run build && npm --workspace=server run build && npm --workspace=agents run build",
     "start": "npm --workspace=server run start",
     "test": "npm --workspace=server run test && npm --workspace=agents run test",
-    "agents:demo": "npm --workspace=agents run start:all:demo"
+    "agents:demo": "npm --workspace=agents run start:all:demo",
+    "seed:demo": "npm --workspace=server run seed:demo"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

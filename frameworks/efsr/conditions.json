@@ -1,0 +1,12 @@
+{
+  "EFSR-3.5": {
+    "fact": "tech.access_log_retention_days",
+    "op": ">=",
+    "value": 1825
+  },
+  "EFSR-4.1": {
+    "fact": "tech.vulnerability_scan_interval_days",
+    "op": "<=",
+    "value": 180
+  }
+}

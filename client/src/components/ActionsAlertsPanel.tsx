@@ -280,6 +280,25 @@ export const ActionsAlertsPanel: React.FC<ActionsAlertsPanelProps> = ({ onUpdate
                       <div className="text-xs text-muted" style={{ marginTop: 3 }}>
                         {item.actionGuide}
                       </div>
+                      {item.impactedFrameworks && item.impactedFrameworks.length > 0 && (
+                        <div className="btn-row" style={{ marginTop: 6, gap: 4, flexWrap: 'wrap' }}>
+                          {item.impactedFrameworks.length >= 2 && (
+                            <span className="badge badge-warn tabular">
+                              {item.impactedFrameworks.length}개 인증 동시 영향
+                            </span>
+                          )}
+                          {item.impactedFrameworks.map((fw) => (
+                            <span
+                              key={fw.frameworkId}
+                              className="badge badge-na"
+                              title={fw.controlCodes.join(', ')}
+                            >
+                              {fw.shortName} ({fw.controlCodes[0]}
+                              {fw.controlCodes.length > 1 ? ` +${fw.controlCodes.length - 1}` : ''})
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <input

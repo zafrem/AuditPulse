@@ -8,6 +8,7 @@
   "description": "금융회사·전자금융업자(핀테크·PG) 대상 금융위원회 전자금융감독규정 핵심 안전성 확보 기준 Crosswalk 스타터 팩",
   "controlsFile": "controls.csv",
   "crosswalkFile": "crosswalk.json",
+  "conditionsFile": "conditions.json",
   "docs": {
     "guide": "docs/GUIDE.md"
   },
