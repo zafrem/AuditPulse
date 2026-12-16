@@ -5,6 +5,10 @@
 
 > **처음 방문하셨나요?** 개발자와 인증 담당자가 매주 함께 보는 입문서 **[docs/GETTING-STARTED.md](docs/GETTING-STARTED.md)**와 **[주요 보안 인증 비교 가이드](docs/FRAMEWORKS-OVERVIEW.md)**부터 읽어보세요.
 
+![AuditPulse 워크스루 미리보기](docs/screenshots/walkthrough.gif)
+
+*가상 데모 데이터(`아크메 핀테크 (Demo)`, ISMS-P 91% / 7대 프레임워크 동시 평가) 기준 연속 화면 미리보기 — `npm run seed:demo` 또는 UI 상단 **데이터 초기화** 모달에서 동일 데이터를 바로 체험할 수 있습니다.*
+
 ## 문서 안내
 
 ### 처음 시작하는 분 · 주간 운영 (학습 & 가이드)
@@ -63,19 +67,41 @@
 
 ## 화면
 
-시연용 샘플 데이터 기준 화면입니다(실제 회사 데이터 아님).
+가상 데모 데이터(`아크메 핀테크 (Demo)`) 기준 주요 화면입니다(실제 회사 데이터 아님).
 
-| 대시보드 · 리포트 | 정형 현황 입력 |
+### 멀티 프레임워크 대시보드 · 인증별 상세 드릴다운
+
+한 번 수집한 공통 팩트로 **ISMS-P(91%) · ISO 27001(88%) · SOC 2(83.3%) · CSAP(77.8%) · 전자금융규정(70%) · PCI-DSS(66.7%) · 사내 사규(61.5%)**를 동시 판정하고, 각 카드에서 상세 판정표와 통제코드별 **증적 ZIP 바인더**를 바로 확인할 수 있습니다.
+
+| 멀티 프레임워크 대시보드 · 리포트 | 인증별 강화 기준 상세 드릴다운 (PCI-DSS) |
 | --- | --- |
-| ![대시보드](docs/screenshots/dashboard.png) | ![정형 현황 입력](docs/screenshots/posture.png) |
+| ![대시보드](docs/screenshots/dashboard.png) | ![인증 상세 드릴다운](docs/screenshots/dashboard-drilldown.png) |
 
-**데이터 인벤토리와 연동 추천** — 운영 시스템을 등록하면 어떤 수집기를 연동해야 `UNKNOWN` 규칙이 해소되는지 우선순위와 함께 안내합니다.
+### 다중 사규 충돌·부족 분석 (Claude LLM) · 도메인팀 아키텍처 취합
 
-![데이터 인벤토리](docs/screenshots/inventory.png)
+여러 권의 사규(`.docx · .md · .txt · .html`)를 임포트해 충돌·미달·구법령·모호 표현을 진단하고, 도메인팀에 서비스 아키텍처·개인정보 흐름·외부 수탁사를 정형 요청해 전사 통합 리스크를 취합합니다.
 
-| 에이전트 | 법령 · 규칙 | 감사 로그 |
-| --- | --- | --- |
-| ![에이전트](docs/screenshots/agents.png) | ![법령·규칙](docs/screenshots/laws.png) | ![감사 로그](docs/screenshots/audit.png) |
+| 다중 사규 임포트 · 충돌/부족 분석 (AI) | 도메인팀 아키텍처 · 개인정보 흐름 취합 |
+| --- | --- |
+| ![다중 사규 분석](docs/screenshots/policy.png) | ![아키텍처 취합](docs/screenshots/architecture.png) |
+
+### 개선 과제(멀티 인증 동시 영향도) · 정형 현황 입력
+
+미충족·만료임박 항목마다 동시 영향을 받는 모든 인증 배지(예: `7개 인증 동시 영향`)와 보완 가이드를 표시하고, JSON Schema 기반 정형 입력과 AES-256-GCM 암호화 시계열 증적을 관리합니다.
+
+| 개선 과제 · 외부 알림 | 정형 현황 입력 · 자동 수집 |
+| --- | --- |
+| ![개선 과제](docs/screenshots/actions.png) | ![정형 현황 입력](docs/screenshots/posture.png) |
+
+### 인벤토리 · 분산 에이전트 · 법령·규칙 · 감사 로그
+
+| 데이터 인벤토리 · 연동 추천 | 분산 에이전트 (gRPC · 보수적 집계) |
+| --- | --- |
+| ![데이터 인벤토리](docs/screenshots/inventory.png) | ![에이전트](docs/screenshots/agents.png) |
+
+| 법령 저장소 · 규칙 승인 (HITL) | 위변조 방지 감사 로그 · 해시체인 검증 |
+| --- | --- |
+| ![법령·규칙](docs/screenshots/laws.png) | ![감사 로그](docs/screenshots/audit.png) |
 
 ---
 
