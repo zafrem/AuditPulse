@@ -5,6 +5,7 @@ import type { AuditPulseStore } from '../db.js';
 import type { ContinuousMonitor } from '../scheduler.js';
 import { FRAMEWORKS_DIR } from '../paths.js';
 import { createInitialPostureSnapshot, FACT_SCHEMA } from './schema.js';
+import { EXTENDED_FACT_SCHEMA } from './extendedControls.js';
 import { encryptBuffer, resolveEvidenceKey } from './crypto.js';
 import {
   buildPolicyDocumentFromInput,
@@ -152,18 +153,33 @@ export async function seedDemoData(
   const nowIso = now.toISOString();
   const rules = store.getAllRules();
 
-  // 2. 데모 기업 정형 현황 (현실적인 준수율 ~85~90%, 일부 미충족, 일부 프레임워크별 기준 차이)
+  // 2. 데모 기업 정형 현황 (인증 심사 직전 보완 단계 ~85~90% 준수율, 프레임워크별 기준 차이 시연)
   const initialDefaults = createInitialPostureSnapshot();
   const baseDemoFacts: Record<string, FactEntry> = { ...initialDefaults.facts };
-  // 확장 통제(boolean, company.* 제외)는 기본적으로 이행 상태로 채운 뒤, 의도된 데모 미충족 항목만 덮어쓴다.
-  for (const field of FACT_SCHEMA) {
-    if (field.type === 'boolean' && !field.key.startsWith('company.') && baseDemoFacts[field.key]?.value === false) {
-      baseDemoFacts[field.key] = {
-        value: true,
-        source: 'WEB_FORM',
-        collectedAt: nowIso,
-      };
-    }
+
+  // 의도된 데모 미충족(FAIL) 확장 통제 (아키텍처·운영 시나리오와 자연스럽게 연결)
+  const DEMO_EXTENDED_FAIL_KEYS = new Set<string>([
+    'tech.security_patch_management_enforced',
+    'sec.third_party_compliance_monitored',
+    'sec.segregation_of_duties_enforced',
+    'dev.security_testing_and_code_review',
+    'ops.asset_disposal_sanitization_enforced',
+    'dr.annual_dr_drill_completed',
+    'privacy.legal_retention_db_separated',
+  ]);
+  // 의도된 데모 만료임박(WARN) 확장 통제
+  const DEMO_EXTENDED_WARN_DAYS: Record<string, number> = {
+    'sec.policy_annual_review_completed': 351, // D-14
+    'ir.annual_incident_drill_completed': 343, // D-22
+  };
+
+  for (const field of EXTENDED_FACT_SCHEMA) {
+    const isFail = DEMO_EXTENDED_FAIL_KEYS.has(field.key);
+    baseDemoFacts[field.key] = {
+      value: !isFail,
+      source: 'WEB_FORM',
+      collectedAt: nowIso,
+    };
   }
   const demoFacts: Record<string, FactEntry> = {
     ...baseDemoFacts,
@@ -306,6 +322,64 @@ export async function seedDemoData(
     `${year}-H2`,
     '인프라보안팀',
   );
+  const evAssetInv = addDemoEvidence(
+    'admin.asset_inventory_maintained',
+    `정보자산목록_및_개인정보흐름표_${year}.txt`,
+    isoDateOffset(-75),
+    `${year}-H2`,
+    '인프라운영팀',
+  );
+  const evPrivacyPolicy = addDemoEvidence(
+    'privacy.policy_published_and_updated',
+    `개인정보처리방침_게시증적_${year}.txt`,
+    isoDateOffset(-65),
+    `${year}-H2`,
+    '법무/개인정보팀',
+  );
+  const evVendorAudit = addDemoEvidence(
+    'privacy.vendor_audit_completed',
+    `수탁사_정기점검_및_교육결과서_${year}.txt`,
+    isoDateOffset(-110),
+    `${year}-Q3`,
+    '개인정보보호팀',
+  );
+
+  const demoEvidences: Record<string, EvidenceRecord> = {
+    'admin.internal_management_plan_established': evPlanLatest,
+    'admin.ciso_cpo_designated': evCiso,
+    'admin.asset_inventory_maintained': evAssetInv,
+    'admin.risk_assessment_completed': evRisk,
+    'admin.security_training_completion_rate': evTrain,
+    'admin.internal_audit_completed': evAudit,
+    'admin.incident_response_plan_and_drill': evIr,
+    'privacy.policy_published_and_updated': evPrivacyPolicy,
+    'privacy.vendor_audit_completed': evVendorAudit,
+  };
+
+  // 확장 ISMS-P 통제 항목별 암호화 데모 증적 자동 시드 (미충족 항목은 제외, 일부는 만료 임박 WARN 유도)
+  const ownerForExtended = (key: string): string => {
+    if (key.startsWith('privacy.')) return '개인정보보호팀';
+    if (key.startsWith('dev.')) return '개발보안팀';
+    if (key.startsWith('mgmt.') || key.startsWith('sec.')) return '보안기획팀';
+    return '인프라보안팀';
+  };
+  EXTENDED_FACT_SCHEMA.forEach((field, idx) => {
+    if (DEMO_EXTENDED_FAIL_KEYS.has(field.key)) return;
+    if (demoEvidences[field.key]) return;
+    const cycleDays = field.defaultRenewalDays ?? 365;
+    const warnDaysAgo = DEMO_EXTENDED_WARN_DAYS[field.key];
+    const daysAgo = warnDaysAgo ?? 35 + ((idx * 17) % Math.max(60, Math.min(200, cycleDays - 45)));
+    const codeMatch = /^\[([0-9.]+)\]/.exec(field.label);
+    const codePrefix = codeMatch ? codeMatch[1] : field.key;
+    demoEvidences[field.key] = addDemoEvidence(
+      field.key,
+      `ISMSP_${codePrefix}_이행증적_${year}.txt`,
+      isoDateOffset(-daysAgo),
+      `${year}-H2`,
+      ownerForExtended(field.key),
+      cycleDays,
+    );
+  });
 
   // 1회차 초기 스냅샷(추이 스파크라인 생성용 — 과거 시점 소폭 낮은 준수율)
   const earlierIso = new Date(now.getTime() - 3600 * 1000).toISOString();
@@ -318,15 +392,10 @@ export async function seedDemoData(
       ...demoFacts,
       'tech.kms_key_rotation_enabled': { value: false, source: 'AGENT_GRPC', collectedAt: earlierIso },
       'tech.host_firewall_enabled': { value: false, source: 'AGENT_GRPC', collectedAt: earlierIso },
+      'mgmt.budget_and_resources_allocated': { value: false, source: 'WEB_FORM', collectedAt: earlierIso },
+      'ops.change_management_enforced': { value: false, source: 'WEB_FORM', collectedAt: earlierIso },
     },
-    evidences: {
-      'admin.internal_management_plan_established': evPlanLatest,
-      'admin.ciso_cpo_designated': evCiso,
-      'admin.risk_assessment_completed': evRisk,
-      'admin.security_training_completion_rate': evTrain,
-      'admin.internal_audit_completed': evAudit,
-      'admin.incident_response_plan_and_drill': evIr,
-    },
+    evidences: demoEvidences,
   };
   store.savePostureSnapshot(earlierPosture);
   monitor.executeEvaluation('INITIAL', actor);

@@ -27,7 +27,8 @@ test('seedDemoData populates full demo dataset and resetSystemData wipes all ope
     const seeded = await seedDemoData(store, monitor, 'TEST_ADMIN', { frameworksDir: fwDir });
     assert.equal(seeded.seeded, true);
     assert.equal(seeded.summary.companyName, DEMO_COMPANY_NAME);
-    assert.equal(seeded.summary.evidencesCount, 7);
+    assert.ok(seeded.summary.complianceRate >= 80 && seeded.summary.complianceRate <= 95, `데모 준수율이 현실적 범위(80~95%)여야 함 (actual=${seeded.summary.complianceRate})`);
+    assert.ok(seeded.summary.evidencesCount >= 60, '핵심+확장 ISMS-P 데모 증적이 충분히 적재되어야 함');
     assert.equal(seeded.summary.inventoryCount, 4);
     assert.equal(seeded.summary.agentsCount, 3);
     assert.equal(seeded.summary.policiesCount, 3);
@@ -35,7 +36,7 @@ test('seedDemoData populates full demo dataset and resetSystemData wipes all ope
     assert.ok(store.listEvaluationRuns(10).length >= 2, '추이 스파크라인용 2회 이상 평가가 저장되어야 함');
     assert.ok(store.listActionItems().length > 0, '미충족/만료임박 개선 과제가 생성되어야 함');
     assert.ok(fs.existsSync(path.join(fwDir, 'internal-policy', 'framework.json')), 'internal-policy 팩이 생성되어야 함');
-    assert.ok(fs.readdirSync(store.evidenceDir).length >= 7, '암호화된 증적 파일이 존재해야 함');
+    assert.ok(fs.readdirSync(store.evidenceDir).length >= 60, '암호화된 증적 파일이 존재해야 함');
 
     // 감사 로그 해시 체인 정상 확인
     const auditInfo = store.getAuditExportInfo();
