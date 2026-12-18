@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   Building2,
   ClipboardList,
+  Code2,
   Database,
   FileSpreadsheet,
   FileText,
   GitBranch,
+  GitMerge,
   History,
   KeyRound,
   LayoutDashboard,
+  Lightbulb,
   ListChecks,
   Radio,
   RotateCcw,
@@ -28,8 +32,11 @@ import { InventoryPanel } from './components/InventoryPanel';
 import { ActionsAlertsPanel } from './components/ActionsAlertsPanel';
 import { PolicyMapperPanel } from './components/PolicyMapperPanel';
 import { ArchitectureIntakePanel } from './components/ArchitectureIntakePanel';
+import { GuidePanel, type GuideSection } from './components/GuidePanel';
 import type {
   AgentsOverviewResponse,
+  DailyMetricSnapshot,
+  WeeklyDeltaSummary,
   AuditLogEntry,
   EvaluationHistoryItem,
   EvaluationRule,
@@ -42,7 +49,7 @@ import type {
   SchedulerStatus,
 } from './types';
 
-type Tab = 'dashboard' | 'policy' | 'architecture' | 'actions' | 'posture' | 'inventory' | 'agents' | 'laws' | 'audit';
+type Tab = 'dashboard' | 'policy' | 'architecture' | 'actions' | 'posture' | 'inventory' | 'agents' | 'laws' | 'audit' | 'guide';
 
 const TAB_META: Record<Tab, { title: string; subtitle: string }> = {
   dashboard: {
@@ -81,14 +88,21 @@ const TAB_META: Record<Tab, { title: string; subtitle: string }> = {
     title: '위변조 방지 감사 로그',
     subtitle: '모든 현황 변경, 에이전트 수집, 규칙 승인, 평가 실행 및 리포트 추출 이력 추적',
   },
+  guide: {
+    title: '운영 가이드 · 매뉴얼',
+    subtitle: 'AuditPulse 화면별 매뉴얼, 표준 운영 프로세스, 실무 유즈케이스 및 외부 API 사용 안내',
+  },
 };
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('dashboard');
+  const [guideSection, setGuideSection] = useState<GuideSection>('manual');
   const [schema, setSchema] = useState<FactFieldDefinition[]>([]);
   const [posture, setPosture] = useState<PostureSnapshot | null>(null);
   const [evaluation, setEvaluation] = useState<EvaluationRun | null>(null);
   const [history, setHistory] = useState<EvaluationHistoryItem[]>([]);
+  const [weeklyDelta, setWeeklyDelta] = useState<WeeklyDeltaSummary | null>(null);
+  const [dailyHistory, setDailyHistory] = useState<DailyMetricSnapshot[]>([]);
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null);
   const [rulesetVersion, setRulesetVersion] = useState('2026.1.0');
   const [baselines, setBaselines] = useState<LawBaseline[]>([]);
@@ -156,6 +170,8 @@ export default function App() {
     setPosture(postureRes);
     setEvaluation(evalRes.latest);
     setHistory(evalRes.history);
+    setWeeklyDelta(evalRes.weeklyDelta ?? null);
+    setDailyHistory(evalRes.dailyHistory ?? []);
     setRulesetVersion(lawRes.rulesetVersion);
     setBaselines(lawRes.baselines);
     setRules(lawRes.rules);
@@ -192,10 +208,10 @@ export default function App() {
   }, [loadAll]);
 
   const pendingCount = proposals.filter((p) => p.status === 'PENDING').length;
-  const onlineAgents = (agentsData?.agents ?? []).filter(
-    (a) => a.healthState !== 'AGENT_HEALTH_STATE_OFFLINE',
-  ).length;
-  const totalAgents = agentsData?.agents.length ?? 0;
+  const totalAgents = agentsData?.agentSummary?.total ?? agentsData?.agents.length ?? 0;
+  const onlineAgents = agentsData?.agentSummary
+    ? agentsData.agentSummary.total - agentsData.agentSummary.offline
+    : (agentsData?.agents ?? []).filter((a) => a.healthState !== 'AGENT_HEALTH_STATE_OFFLINE').length;
   const meta = TAB_META[tab];
   const canResetData =
     authInfo?.actor.role === 'SYSTEM_ADMIN' && authInfo.dataResetEnabled !== false;
@@ -325,26 +341,74 @@ export default function App() {
           </div>
         </div>
 
-        {/* 사이드바 하단 실시간 엔진 상태 카드 */}
-        <div className="sidebar-status-card">
-          <div className="sidebar-status-title">System Pulse</div>
-          <div className="status-row">
-            <span className="status-dot-wrap">
-              <span className={`live-dot ${scheduler?.enabled ? 'pulse' : 'off'}`} />
-              상시 분석 엔진
-            </span>
-            <strong className="tabular">{scheduler?.enabled ? `${scheduler.intervalSeconds}s` : 'OFF'}</strong>
+        {/* 사이드바 하단 실시간 엔진 상태 카드 + 가이드 링크 */}
+        <div className="sidebar-bottom">
+          <div className="sidebar-status-card">
+            <div className="sidebar-status-title">System Pulse</div>
+            <div className="status-row">
+              <span className="status-dot-wrap">
+                <span className={`live-dot ${scheduler?.enabled ? 'pulse' : 'off'}`} />
+                상시 분석 엔진
+              </span>
+              <strong className="tabular">{scheduler?.enabled ? `${scheduler.intervalSeconds}s` : 'OFF'}</strong>
+            </div>
+            <div className="status-row">
+              <span className="status-dot-wrap">
+                <span className={`live-dot ${onlineAgents > 0 ? 'pulse' : 'off'}`} />
+                gRPC Manager
+              </span>
+              <strong className="tabular">:{agentsData?.grpcPort ?? 50051}</strong>
+            </div>
+            <div className="status-row">
+              <span>규칙셋 버전</span>
+              <strong className="tabular">{rulesetVersion}</strong>
+            </div>
           </div>
-          <div className="status-row">
-            <span className="status-dot-wrap">
-              <span className={`live-dot ${onlineAgents > 0 ? 'pulse' : 'off'}`} />
-              gRPC Manager
-            </span>
-            <strong className="tabular">:{agentsData?.grpcPort ?? 50051}</strong>
-          </div>
-          <div className="status-row">
-            <span>규칙셋 버전</span>
-            <strong className="tabular">{rulesetVersion}</strong>
+
+          <div className="sidebar-guide-card">
+            <div className="sidebar-status-title">Guide &amp; Docs</div>
+            <div className="sidebar-guide-grid">
+              <button
+                type="button"
+                className={`sidebar-guide-btn ${tab === 'guide' && guideSection === 'manual' ? 'active' : ''}`}
+                onClick={() => {
+                  setGuideSection('manual');
+                  setTab('guide');
+                }}
+              >
+                <BookOpen size={13} /> 매뉴얼
+              </button>
+              <button
+                type="button"
+                className={`sidebar-guide-btn ${tab === 'guide' && guideSection === 'process' ? 'active' : ''}`}
+                onClick={() => {
+                  setGuideSection('process');
+                  setTab('guide');
+                }}
+              >
+                <GitMerge size={13} /> 프로세스
+              </button>
+              <button
+                type="button"
+                className={`sidebar-guide-btn ${tab === 'guide' && guideSection === 'usecases' ? 'active' : ''}`}
+                onClick={() => {
+                  setGuideSection('usecases');
+                  setTab('guide');
+                }}
+              >
+                <Lightbulb size={13} /> 유즈케이스
+              </button>
+              <button
+                type="button"
+                className={`sidebar-guide-btn ${tab === 'guide' && guideSection === 'api' ? 'active' : ''}`}
+                onClick={() => {
+                  setGuideSection('api');
+                  setTab('guide');
+                }}
+              >
+                <Code2 size={13} /> API 가이드
+              </button>
+            </div>
           </div>
         </div>
       </aside>
@@ -379,7 +443,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn-sm btn-outline"
-                style={{ color: '#dc2626', borderColor: '#fecaca' }}
+                style={{ color: '#111111', borderColor: '#171717' }}
                 title="모든 운영 데이터 삭제(초기화) 또는 데모 데이터 불러오기"
                 onClick={() => {
                   setDataError(null);
@@ -415,6 +479,8 @@ export default function App() {
             <Dashboard
               evaluation={evaluation}
               history={history}
+              weeklyDelta={weeklyDelta}
+              dailyHistory={dailyHistory}
               scheduler={scheduler}
               frameworks={frameworks}
               loaded={loadedOnce}
@@ -472,6 +538,10 @@ export default function App() {
             />
           )}
 
+          {tab === 'guide' && (
+            <GuidePanel section={guideSection} onChangeSection={setGuideSection} onNavigateTab={(next) => setTab(next)} />
+          )}
+
           {tab === 'audit' &&
             (authInfo?.actor.role === 'DOMAIN_OWNER' ? (
               <div className="card">
@@ -492,7 +562,7 @@ export default function App() {
         <div className="modal-backdrop">
           <div className="modal-card">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <AlertTriangle size={18} color="#dc2626" /> 데이터 초기화 · 데모 데이터 관리
+              <AlertTriangle size={18} color="#111111" /> 데이터 초기화 · 데모 데이터 관리
             </h3>
             <p className="text-sm text-muted" style={{ margin: 0 }}>
               <strong>전체 데이터 삭제</strong>를 실행하면 아래 운영 데이터가 모두 영구 삭제되며 백지 상태로 초기화됩니다.
@@ -502,8 +572,8 @@ export default function App() {
               style={{
                 margin: '4px 0',
                 padding: '10px 14px 10px 28px',
-                background: '#fef2f2',
-                border: '1px solid #fecaca',
+                background: '#f4f4f5',
+                border: '1px solid #a3a3a3',
                 borderRadius: 8,
                 lineHeight: 1.7,
               }}

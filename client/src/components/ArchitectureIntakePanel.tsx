@@ -346,7 +346,7 @@ export const ArchitectureIntakePanel: React.FC<ArchitectureIntakePanelProps> = (
       <div className="hero-card section-header" style={{ marginBottom: 0 }}>
         <div>
           <h3 className="card-title" style={{ color: '#ffffff' }}>
-            <GitBranch size={18} style={{ color: '#38bdf8' }} /> 도메인팀 아키텍처 · 개인정보 흐름 요청 및 전사 취합
+            <GitBranch size={18} style={{ color: '#e5e5e5' }} /> 도메인팀 아키텍처 · 개인정보 흐름 요청 및 전사 취합
           </h3>
           <p className="text-sm text-muted" style={{ margin: '4px 0 0' }}>
             에이전트가 추론할 수 없는 서비스 범위·개인정보 처리 목적·외부 수탁사·CIA 등급을 도메인팀에 정형 요청하고,
@@ -380,9 +380,9 @@ export const ArchitectureIntakePanel: React.FC<ArchitectureIntakePanelProps> = (
 
       {/* 전사 취합 경고 배너 */}
       {agg && agg.alerts.length > 0 && (
-        <div className="card" style={{ borderLeft: '4px solid #f59e0b', background: '#fffbeb' }}>
+        <div className="card" style={{ borderLeft: '4px solid #171717', background: '#fafafa' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-            <AlertTriangle size={16} color="#d97706" />
+            <AlertTriangle size={16} color="#171717" />
             <strong>취합 아키텍처 리스크 알림 ({agg.alerts.length}건)</strong>
           </div>
           <ul style={{ margin: 0, paddingLeft: 18 }} className="text-sm">
@@ -541,7 +541,7 @@ export const ArchitectureIntakePanel: React.FC<ArchitectureIntakePanelProps> = (
 
       {/* 도메인팀 정형 제출 폼 */}
       {submittingReq && (
-        <form className="card stack-md" style={{ border: '2px solid #2563eb' }} onSubmit={handleSubmitArchitecture}>
+        <form className="card stack-md" style={{ border: '2px solid #111111' }} onSubmit={handleSubmitArchitecture}>
           <div className="flex-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <div>
               <h3 className="card-title" style={{ margin: 0 }}>
@@ -959,7 +959,7 @@ export const ArchitectureIntakePanel: React.FC<ArchitectureIntakePanelProps> = (
                           </div>
                         )}
                         {req.reviewNote && (
-                          <div className="text-xs" style={{ marginTop: 3, color: '#b45309' }}>
+                          <div className="text-xs" style={{ marginTop: 3, color: '#404040' }}>
                             검토 메모: {req.reviewNote} ({req.reviewedBy})
                           </div>
                         )}
@@ -1243,8 +1243,8 @@ export const ArchitectureIntakePanel: React.FC<ArchitectureIntakePanelProps> = (
               </div>
               <pre
                 style={{
-                  background: '#0f172a',
-                  color: '#e2e8f0',
+                  background: '#0a0a0a',
+                  color: '#e5e5e5',
                   padding: 14,
                   borderRadius: 8,
                   overflowX: 'auto',

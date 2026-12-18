@@ -266,6 +266,8 @@ export interface AggregatedFactSummary {
   aggregationMode: string;
   aggregatedValue: boolean | string | number | string[];
   contributingCount: number;
+  /** 가장 약한 관측 전체 개수(목록이 Top N으로 잘려도 원래 개수) */
+  weakestTotal?: number;
   weakestAgents: Array<{
     agentId: string;
     displayName: string;
@@ -280,6 +282,7 @@ export interface AggregatedFactSummary {
     agentId: string;
     displayName: string;
     hostIdentifier: string;
+    targetResource?: string;
     value: boolean | string | number | string[];
     collectedAt: string;
   }>;
@@ -295,12 +298,120 @@ export interface AgentReportSummary {
   evaluationRunId: string | null;
 }
 
+export interface CountWithOffline {
+  value: string;
+  count: number;
+  offline: number;
+}
+
+export interface AgentFleetSummary {
+  total: number;
+  online: number;
+  degraded: number;
+  offline: number;
+  byType: CountWithOffline[];
+  byZone: CountWithOffline[];
+  byLabel: Record<string, CountWithOffline[]>;
+  offlineTop: Array<{ agentId: string; displayName: string; hostIdentifier: string; lastHeartbeatAt: string }>;
+}
+
+export interface ScopeSummary {
+  filterActive: boolean;
+  totalObservations: number;
+  excluded: number;
+  unmapped: number;
+  indirect: number;
+  excludedTargets: Array<{ assetId: string; assetName: string; targetResource: string }>;
+  unmappedTargets: string[];
+}
+
 export interface AgentsOverviewResponse {
   grpcPort: number;
   protoPackage: string;
+  /** 이상 우선 정렬 후 agentLimit개로 잘린 목록 */
   agents: AgentNodeView[];
+  agentsMatched: number;
+  agentSummary: AgentFleetSummary;
   aggregatedFacts: AggregatedFactSummary[];
+  scopeSummary: ScopeSummary | null;
   recentReports: AgentReportSummary[];
+}
+
+export interface AgentListQuery {
+  q?: string;
+  health?: 'online' | 'degraded' | 'offline';
+  type?: string;
+  zone?: string;
+  label?: string;
+  agentLimit?: number;
+  topN?: number;
+}
+
+export interface WorstTarget {
+  target: string;
+  failedFacts: number;
+  failedFactKeys: string[];
+}
+
+export interface GroupOverview {
+  groupKey: string;
+  labels: Record<string, string>;
+  targets: number;
+  staleObservations: number;
+  booleanPassed: number;
+  booleanFailed: number;
+  passRate: number | null;
+  failingFacts: number;
+  worstTargets: WorstTarget[];
+  worstTargetsTotal: number;
+}
+
+export interface GroupViewScope {
+  totalObservations: number;
+  included: number;
+  excluded: number;
+  unmapped: number;
+  indirect: number;
+}
+
+export interface GroupOverviewResponse {
+  generatedAt: string;
+  groupBy: string[];
+  frameworkId: string | null;
+  topN: number;
+  scope: GroupViewScope;
+  groups: GroupOverview[];
+}
+
+export interface GroupFactDetail {
+  groupKey: string;
+  labels: Record<string, string>;
+  aggregationMode: string | null;
+  aggregatedValue: boolean | string | number | string[] | null;
+  total: number;
+  stale: number;
+  passed: number | null;
+  failed: number | null;
+  weakest: AggregatedFactSummary['weakestAgents'];
+  weakestTotal: number;
+  decidesGlobal: boolean;
+}
+
+export interface GroupFactDetailResponse {
+  generatedAt: string;
+  groupBy: string[];
+  frameworkId: string | null;
+  topN: number;
+  scope: GroupViewScope;
+  factKey: string;
+  global: AggregatedFactSummary | null;
+  groups: GroupFactDetail[];
+}
+
+export interface GroupConfigResponse {
+  groupBy: string[];
+  maxKeys: number;
+  availableKeys: Array<{ key: string; label: string }>;
 }
 
 export interface LawImpactedRule {
@@ -335,6 +446,8 @@ export interface LlmSettings {
   effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   allowCompanyData: boolean;
   apiKeyConfigured: boolean;
+  apiKeySource?: 'STORED_ENCRYPTED' | 'ENV' | 'NONE';
+  apiKeyMasked?: string;
   usage?: { calls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number };
 }
 
@@ -363,6 +476,14 @@ export interface LawGapReport {
   notice: string;
 }
 
+export type ManagementStatus = 'UNIDENTIFIED' | 'MANAGED' | 'DECOMMISSIONING' | 'DECOMMISSIONED' | 'EXCLUDED';
+export type TagCategory = 'CORE' | 'SECURITY' | 'CUSTOM';
+export type TagValueType = 'ENUM' | 'MULTI_ENUM' | 'STRING' | 'NUMBER' | 'BOOLEAN' | 'DATE';
+export type TagAuthority = 'OBSERVED_OK' | 'MANAGED_ONLY';
+export type TagSource = 'observed' | 'inferred' | 'managed';
+export type ScopeValue = 'IN_SCOPE' | 'OUT_OF_SCOPE' | 'INDIRECT';
+export type TagValue = string | number | boolean | string[];
+
 export interface InventorySystem {
   id: string;
   name: string;
@@ -371,6 +492,211 @@ export interface InventorySystem {
   owner: string;
   hasPersonalData: boolean;
   note: string;
+  parentId?: string | null;
+  canonicalKey?: string;
+  managementStatus?: ManagementStatus;
+}
+
+export interface TagDefinition {
+  key: string;
+  label: string;
+  category: TagCategory;
+  valueType: TagValueType;
+  allowedValues: string[] | null;
+  pattern: string | null;
+  required: boolean;
+  inheritable: boolean;
+  authority: TagAuthority;
+  appliesTo: string[] | null;
+  externalKeyAliases: string[];
+  description: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AssetTagRecord {
+  assetId: string;
+  key: string;
+  value: TagValue;
+  source: TagSource;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface AssetScopeDecision {
+  assetId: string;
+  frameworkId: string;
+  scope: ScopeValue;
+  rationale: string;
+  approvedBy: string;
+  approvedAt: string | null;
+  reviewBy: string | null;
+  updatedAt: string;
+}
+
+export interface EffectiveTag {
+  key: string;
+  label: string;
+  category: TagCategory;
+  valueType: TagValueType;
+  value: TagValue;
+  source: TagSource;
+  inheritedFrom: string | null;
+  drift: boolean;
+  observedValue?: TagValue;
+  unregistered?: boolean;
+}
+
+export interface EffectiveScope {
+  frameworkId: string;
+  scope: ScopeValue;
+  rationale: string;
+  approvedBy: string;
+  approvedAt: string | null;
+  reviewBy: string | null;
+  inheritedFrom: string | null;
+  reviewDue: boolean;
+}
+
+export interface EffectiveAssetMetadata {
+  assetId: string;
+  tags: EffectiveTag[];
+  scopes: EffectiveScope[];
+  missingRequiredKeys: string[];
+  driftKeys: string[];
+  reviewDueFrameworks: string[];
+  unregisteredObservedKeys: string[];
+}
+
+export interface CollectorFieldSpec {
+  key: string;
+  label: string;
+  secret: boolean;
+  required?: boolean;
+  multiline?: boolean;
+  isUrl?: boolean;
+  placeholder?: string;
+}
+
+export interface CollectorProviderSchema {
+  provider: string;
+  label: string;
+  description: string;
+  fields: CollectorFieldSpec[];
+}
+
+export interface MaskedSecretInfo {
+  configured: boolean;
+  masked: string;
+}
+
+export interface CollectorConfigItem {
+  id: string;
+  name: string;
+  provider: string;
+  enabled: boolean;
+  scheduleCron: string;
+  config: Record<string, string>;
+  secrets: Record<string, MaskedSecretInfo>;
+  customSecretKeys: string[];
+  note: string;
+  lastTestedAt: string | null;
+  lastStatus: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DailyMetricSnapshot {
+  snapshotDate: string;
+  capturedAt: string;
+  complianceRate: number;
+  passCount: number;
+  failCount: number;
+  warnCount: number;
+  unknownCount: number;
+  naCount: number;
+  totalRules: number;
+  assetCount: number;
+  unidentifiedAssetCount: number;
+  openActionCount: number;
+  evaluationId: string;
+  frameworkRates?: Record<string, number>;
+}
+
+export interface FrameworkPeriodDelta {
+  current: number;
+  baseline: number;
+  delta: number;
+}
+
+export interface WeeklyDeltaSummary {
+  days: number;
+  hasBaseline: boolean;
+  isFullWindow: boolean;
+  actualDaysDiff: number;
+  baselineDate: string | null;
+  currentDate: string | null;
+  complianceRateDelta: number | null;
+  passDelta: number | null;
+  failDelta: number | null;
+  warnDelta: number | null;
+  unknownDelta: number | null;
+  assetDelta: number | null;
+  unidentifiedAssetDelta: number | null;
+  openActionDelta: number | null;
+  frameworkDeltas?: Record<string, FrameworkPeriodDelta>;
+  baseline: DailyMetricSnapshot | null;
+  current: DailyMetricSnapshot | null;
+}
+
+export interface ReportAnalysisCommentary {
+  evaluationId: string;
+  summary: string;
+  keyRisks: string[];
+  recommendations: string[];
+  source: 'MANUAL' | 'CLAUDE';
+  model?: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export type DataRequestCategory = 'EVIDENCE' | 'FACT' | 'ARCHITECTURE' | 'ACTION' | 'GENERAL';
+export type DataRequestChannel = 'SLACK' | 'EMAIL' | 'BOTH';
+export type DataRequestStatus = 'PENDING' | 'IN_PROGRESS' | 'SUBMITTED' | 'APPROVED' | 'CANCELLED';
+
+export interface DataRequestRecord {
+  id: string;
+  title: string;
+  category: DataRequestCategory;
+  targetRef: string;
+  description: string;
+  recipientName: string;
+  recipientTeam: string;
+  recipientEmail: string;
+  recipientSlack: string;
+  channel: DataRequestChannel;
+  dueDate: string;
+  reminderIntervalHours: number;
+  status: DataRequestStatus;
+  lastRemindedAt: string | null;
+  reminderCount: number;
+  responseNote: string;
+  requestedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmailSettings {
+  enabled: boolean;
+  host: string;
+  port: number;
+  secure: boolean;
+  username: string;
+  fromAddress: string;
+  fromName: string;
+  passwordConfigured: boolean;
+  passwordMasked: string;
 }
 
 export interface InventoryRecommendation {
@@ -470,6 +796,13 @@ export interface FrameworkPackOverview {
   shortName: string;
   version: string;
   jurisdiction: string;
+  weeklyDelta?: {
+    delta: number;
+    baseline: number;
+    baselineDate: string | null;
+    actualDaysDiff: number;
+    isFullWindow: boolean;
+  } | null;
   category: 'certification' | 'regulation' | 'internal';
   isDefault: boolean;
   description: string;

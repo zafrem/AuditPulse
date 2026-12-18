@@ -1,5 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { AuditPulseStore } from '../db.js';
+import { decryptString, encryptString, resolveEvidenceKey } from './crypto.js';
+
+const API_KEY_META = 'llm_api_key_enc';
 
 /** 기본 모델: Claude Opus 5.5. 제품 설정(PUT /settings/llm) 또는 LAW_LLM_MODEL 로 바꿀 수 있다. */
 export const DEFAULT_LLM_MODEL = 'claude-opus-5-5';
@@ -95,13 +98,135 @@ export function saveLlmSettings(store: AuditPulseStore, input: Partial<LlmSettin
   return runtime;
 }
 
+function maskApiKey(plain: string): string {
+  if (!plain) return '';
+  if (plain.length <= 8) return '****';
+  return `${plain.slice(0, 4)}****${plain.slice(-4)}`;
+}
+
+export function saveLlmApiKey(store: AuditPulseStore, rawApiKey: string): void {
+  const trimmed = rawApiKey.trim();
+  if (!trimmed) return;
+  const enc = encryptString(trimmed, resolveEvidenceKey(store.dataDir));
+  store.setMeta(API_KEY_META, enc);
+}
+
+export function clearLlmApiKey(store: AuditPulseStore): void {
+  store.deleteMeta(API_KEY_META);
+}
+
+export function resolveLlmApiKey(store: AuditPulseStore | null = usageStore): {
+  key: string;
+  source: 'STORED_ENCRYPTED' | 'ENV' | 'NONE';
+} {
+  if (store) {
+    const enc = store.getMeta(API_KEY_META, '');
+    if (enc) {
+      try {
+        const plain = decryptString(enc, resolveEvidenceKey(store.dataDir)).trim();
+        if (plain) return { key: plain, source: 'STORED_ENCRYPTED' };
+      } catch {
+        // 키 변경 등으로 복호화 실패 시 안전하게 무시하고 폴백
+      }
+    }
+  }
+  const envKey = process.env.ANTHROPIC_API_KEY?.trim() || '';
+  if (envKey) return { key: envKey, source: 'ENV' };
+  return { key: '', source: 'NONE' };
+}
+
+export function getLlmApiKeyStatus(store: AuditPulseStore | null = usageStore): {
+  configured: boolean;
+  source: 'STORED_ENCRYPTED' | 'ENV' | 'NONE';
+  masked: string;
+} {
+  const resolved = resolveLlmApiKey(store);
+  return {
+    configured: Boolean(resolved.key),
+    source: resolved.source,
+    masked: resolved.key ? maskApiKey(resolved.key) : '',
+  };
+}
+
 export function apiKeyPresent(): boolean {
-  return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+  return Boolean(resolveLlmApiKey().key);
 }
 
 /** 키가 있고 설정에서 켜져 있을 때만 LLM 보조 기능을 쓴다. */
 export function llmConfigured(): boolean {
   return apiKeyPresent() && runtime.enabled;
+}
+
+export interface ClaudeJsonResult {
+  ok: true;
+  data: Record<string, unknown>;
+}
+export interface ClaudeJsonError {
+  ok: false;
+  status?: number;
+  error: string;
+}
+
+/**
+ * Claude API(공식 SDK)로 JSON 객체 하나를 요청하고 실패 시 구체적인 오류 사유를 반환한다.
+ * - API 키는 절대 로그나 오류 메시지에 포함하지 않는다.
+ * - 모델이 output_config(effort)를 지원하지 않아 400을 반환하면 output_config 없이 1회 재시도한다.
+ */
+export async function askClaudeJsonDetailed(
+  system: string,
+  user: string,
+  opts: { fetchImpl?: typeof fetch; timeoutMs?: number; maxTokens?: number; useEffort?: boolean } = {},
+): Promise<ClaudeJsonResult | ClaudeJsonError> {
+  const apiKey = resolveLlmApiKey().key;
+  if (!apiKey) return { ok: false, status: 400, error: 'Claude API 키가 설정되지 않았습니다.' };
+  if (!runtime.enabled) return { ok: false, status: 400, error: 'LLM 기능이 비활성화되어 있습니다.' };
+
+  const client = new Anthropic({ apiKey, fetch: opts.fetchImpl, maxRetries: 1, timeout: opts.timeoutMs ?? 60_000 });
+  const send = async (withEffort: boolean) => {
+    const params: Record<string, unknown> = {
+      model: runtime.model,
+      max_tokens: opts.maxTokens ?? 8000,
+      system,
+      messages: [{ role: 'user', content: user }],
+    };
+    if (withEffort && opts.useEffort !== false) {
+      params.output_config = { effort: runtime.effort };
+    }
+    return client.messages.create(params as unknown as Anthropic.MessageCreateParamsNonStreaming);
+  };
+
+  try {
+    let res: Anthropic.Message;
+    try {
+      res = await send(opts.useEffort !== false);
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      const status = (firstErr as { status?: number })?.status;
+      if (opts.useEffort !== false && status === 400 && /output_config|effort/i.test(msg)) {
+        res = await send(false);
+      } else {
+        throw firstErr;
+      }
+    }
+
+    recordUsage(res.usage);
+    if (res.stop_reason === 'refusal') return { ok: false, status: 422, error: 'Claude 모델이 요청 응답을 거절(refusal)했습니다.' };
+    if (res.stop_reason === 'max_tokens') return { ok: false, status: 502, error: '응답이 최대 토큰 한도(max_tokens)에서 잘렸습니다.' };
+    const text = res.content.find((b): b is Anthropic.TextBlock => b.type === 'text')?.text ?? '';
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return { ok: false, status: 502, error: 'Claude 응답에서 JSON 객체를 찾을 수 없습니다.' };
+    const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, status: 502, error: 'Claude 응답이 유효한 JSON 객체가 아닙니다.' };
+    }
+    return { ok: true, data: parsed as Record<string, unknown> };
+  } catch (err) {
+    const status = (err as { status?: number })?.status;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = rawMsg.replace(/sk-ant-[A-Za-z0-9_-]+/g, 'sk-ant-***').slice(0, 400);
+    return { ok: false, status: status ?? 502, error: status ? `Claude API 오류 (HTTP ${status}): ${safeMsg}` : `Claude API 호출 실패: ${safeMsg}` };
+  }
 }
 
 /**
@@ -113,26 +238,6 @@ export async function askClaudeJson(
   user: string,
   opts: { fetchImpl?: typeof fetch; timeoutMs?: number; maxTokens?: number } = {},
 ): Promise<Record<string, unknown> | null> {
-  const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
-  if (!apiKey || !runtime.enabled) return null;
-  try {
-    const client = new Anthropic({ apiKey, fetch: opts.fetchImpl, maxRetries: 2, timeout: opts.timeoutMs ?? 120_000 });
-    const res = await client.messages.create({
-      model: runtime.model,
-      max_tokens: opts.maxTokens ?? 8000,
-      output_config: { effort: runtime.effort },
-      system,
-      messages: [{ role: 'user', content: user }],
-    });
-    recordUsage(res.usage);
-    if (res.stop_reason === 'refusal' || res.stop_reason === 'max_tokens') return null;
-    const text = res.content.find((b): b is Anthropic.TextBlock => b.type === 'text')?.text ?? '';
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start < 0 || end <= start) return null;
-    const parsed: unknown = JSON.parse(text.slice(start, end + 1));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+  const res = await askClaudeJsonDetailed(system, user, opts);
+  return res.ok ? res.data : null;
 }

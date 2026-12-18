@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import yaml from 'js-yaml';
-import { CollectorSkip, clampInt, type AgentObservationInput, type Collector } from '../collect.js';
+import { CollectorSkip, clampInt, type AgentObservationInput, type Collector, type CollectorOutput } from '../collect.js';
 
 export type DataHubDriverType = 'snowflake' | 'splunk' | 'http_json';
 export type DataHubValueKind = 'bool' | 'int' | 'double' | 'enum' | 'list' | 'date';
@@ -28,6 +28,14 @@ export interface DataHubQueryItem {
   /** 숫자형 허용 범위 (선택) */
   min?: number;
   max?: number;
+  /**
+   * true면 결과의 **행 1개 = 대상 1개**로 보고한다(수천 대 DB·계정의 요약을 한 쿼리로 수집).
+   * `targetColumn`이 필수이며 대상 이름이 비어 있거나 중복이면 그 행은 보고하지 않는다.
+   * 각 행은 집계 결과(예: 대상별 암호화 여부)여야 하며 원문 로그 덤프는 허용되지 않는다.
+   */
+  perTarget?: boolean;
+  /** perTarget 최대 대상 수(기본 5000, 상한 20000). 초과분은 보고하지 않고 TRUNCATED 경고를 낸다. */
+  maxTargets?: number;
 }
 
 export interface DataHubQueryPack {
@@ -42,12 +50,21 @@ export interface DataHubQueryPack {
 export interface DataHubQueryExecutionResult {
   rows: Array<Record<string, unknown>>;
   queryId?: string;
+  /** 드라이버가 결과를 일부만 가져온 경우(분할 결과·행 수 상한) true */
+  truncated?: boolean;
 }
 
 export interface DataHubDriver {
   readonly type: DataHubDriverType;
-  execute(query: string, meta: { factKey: string; vars: Record<string, string> }): Promise<DataHubQueryExecutionResult>;
+  execute(
+    query: string,
+    meta: { factKey: string; vars: Record<string, string>; maxRows?: number },
+  ): Promise<DataHubQueryExecutionResult>;
 }
+
+export const DEFAULT_MAX_TARGETS = 5000;
+export const MAX_TARGETS_LIMIT = 20000;
+const MAX_TARGET_LEN = 240;
 
 const SAFE_VAR_VALUE = /^[A-Za-z0-9_.\-/:* ]+$/;
 const MAX_SCALAR_STR_LEN = 512;
@@ -261,6 +278,12 @@ export function validateQueryPack(
     if (item.targetResource) {
       interpolateQuery(item.targetResource, mergedVars);
     }
+    if (item.perTarget) {
+      if (!item.targetColumn) throw new Error(`perTarget 쿼리(${item.factKey})에는 targetColumn이 필요합니다.`);
+      if (item.maxTargets !== undefined && (!Number.isInteger(item.maxTargets) || item.maxTargets < 1 || item.maxTargets > MAX_TARGETS_LIMIT)) {
+        throw new Error(`maxTargets는 1~${MAX_TARGETS_LIMIT} 사이 정수여야 합니다(${item.factKey}).`);
+      }
+    }
     factKeys.push(item.factKey);
   }
 
@@ -279,6 +302,113 @@ function getCaseInsensitive(row: Record<string, unknown>, col: string): unknown 
     if (k.toLowerCase() === lower) return v;
   }
   return undefined;
+}
+
+
+/**
+ * perTarget 모드: 행 1개 = 대상 1개. 일부 행이 잘못돼도(오래됨·값 오류·이름 없음·중복) 나머지는 보고하고
+ * 건너뛴 개수를 경고 코드로 알린다. 보고된 대상이 하나도 없으면 첫 사유로 CollectorSkip.
+ */
+function perTargetResult(
+  item: DataHubQueryItem,
+  pack: DataHubQueryPack,
+  driver: DataHubDriver,
+  execRes: DataHubQueryExecutionResult,
+  renderedQuery: string,
+  collectorName: string,
+  maxTargets: number,
+  now: Date,
+  vars: Record<string, string>,
+): { observations: AgentObservationInput[]; warningCode?: string } {
+  const rows = Array.isArray(execRes.rows) ? execRes.rows : [];
+  if (rows.length === 0) throw new CollectorSkip('DATAHUB_NO_ROWS', '쿼리 결과가 0행입니다.');
+  const valueCol = item.valueColumn ?? 'val';
+  const obsCol = item.observedAtColumn ?? 'observed_at';
+  const targetCol = item.targetColumn ?? 'target';
+  const maxAgeHours = item.maxAgeHours ?? pack.defaultMaxAgeHours ?? 48;
+  const querySha256 = crypto.createHash('sha256').update(renderedQuery, 'utf-8').digest('hex');
+
+  let truncated = Boolean(execRes.truncated);
+  let usable = rows;
+  if (rows.length > maxTargets) {
+    truncated = true;
+    usable = rows.slice(0, maxTargets);
+  }
+
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  const observations: AgentObservationInput[] = [];
+  const skipped = new Map<string, number>();
+  const firstReason: { code?: string } = {};
+  const skip = (code: string) => {
+    skipped.set(code, (skipped.get(code) ?? 0) + 1);
+    firstReason.code ??= code;
+  };
+
+  // 중복 대상은 어느 값이 맞는지 알 수 없으므로 해당 대상 전체를 보고하지 않는다.
+  for (const row of usable) {
+    const t = getCaseInsensitive(row, targetCol);
+    const name = typeof t === 'string' ? t.trim() : typeof t === 'number' ? String(t) : '';
+    if (!name) continue;
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
+  }
+
+  for (const row of usable) {
+    const rawTarget = getCaseInsensitive(row, targetCol);
+    const target = typeof rawTarget === 'string' ? rawTarget.trim() : typeof rawTarget === 'number' ? String(rawTarget) : '';
+    if (!target || target.length > MAX_TARGET_LEN) {
+      skip('DATAHUB_BAD_TARGET');
+      continue;
+    }
+    if (duplicates.has(target)) {
+      skip('DATAHUB_DUPLICATE_TARGET');
+      continue;
+    }
+    let observedAtIso: string | undefined;
+    const rawObs = getCaseInsensitive(row, obsCol);
+    if (rawObs !== undefined && rawObs !== null && String(rawObs).trim() !== '') {
+      const ms = Date.parse(String(rawObs));
+      if (!Number.isNaN(ms)) {
+        observedAtIso = new Date(ms).toISOString();
+        if ((now.getTime() - ms) / 3_600_000 > maxAgeHours) {
+          skip('UPSTREAM_STALE');
+          continue;
+        }
+      }
+    }
+    try {
+      const value = coerceTypedValue(getCaseInsensitive(row, valueCol), item);
+      observations.push({
+        factKey: item.factKey,
+        collectorName,
+        targetResource: target,
+        value,
+        valueKind: item.valueKind,
+        rawSnapshotForHash: {
+          driver: driver.type,
+          packName: pack.packName,
+          queryId: execRes.queryId ?? null,
+          querySha256,
+          observedAt: observedAtIso ?? null,
+          target,
+          value,
+        },
+      });
+    } catch (err) {
+      skip(err instanceof CollectorSkip ? err.code : 'DATAHUB_INVALID_VALUE');
+    }
+  }
+  void vars;
+
+  if (observations.length === 0) {
+    throw new CollectorSkip(firstReason.code ?? 'DATAHUB_NO_TARGETS', `보고 가능한 대상이 없습니다(행 ${rows.length}개).`);
+  }
+  const skippedTotal = Array.from(skipped.values()).reduce((a, b) => a + b, 0);
+  const parts: string[] = [];
+  if (truncated) parts.push('TRUNCATED');
+  if (skippedTotal > 0) parts.push(`SKIPPED:${skippedTotal}:${firstReason.code}`);
+  return parts.length > 0 ? { observations, warningCode: parts.join(',') } : { observations };
 }
 
 /**
@@ -308,14 +438,20 @@ export function createDataHubCollectors(
     const collectorName = item.id || `${pack.driver}_${item.factKey.replace(/\./g, '_')}_${idx + 1}`;
     return {
       name: collectorName,
-      run: async (): Promise<AgentObservationInput[]> => {
+      run: async (): Promise<CollectorOutput> => {
         const renderedQuery = interpolateQuery(item.query, mergedVars);
         assertReadOnlyQuery(driver.type, renderedQuery);
 
+        const maxTargets = Math.min(item.maxTargets ?? DEFAULT_MAX_TARGETS, MAX_TARGETS_LIMIT);
         const execRes = await driver.execute(renderedQuery, {
           factKey: item.factKey,
           vars: mergedVars,
+          maxRows: item.perTarget ? maxTargets + 1 : undefined,
         });
+
+        if (item.perTarget) {
+          return perTargetResult(item, pack, driver, execRes, renderedQuery, collectorName, maxTargets, nowFn(), mergedVars);
+        }
 
         if (!Array.isArray(execRes.rows) || execRes.rows.length === 0) {
           throw new CollectorSkip('DATAHUB_NO_ROWS', '쿼리 결과가 0행입니다.');
@@ -435,7 +571,7 @@ export function createSnowflakeDriver(opts?: {
       }
       const payload = (await res.json()) as {
         statementHandle?: string;
-        resultSetMetaData?: { rowType?: Array<{ name: string }> };
+        resultSetMetaData?: { rowType?: Array<{ name: string }>; numRows?: number; partitionInfo?: unknown[] };
         data?: Array<Array<unknown>>;
       };
 
@@ -448,7 +584,10 @@ export function createSnowflakeDriver(opts?: {
         return obj;
       });
 
-      return { rows, queryId: payload.statementHandle };
+      const meta2 = payload.resultSetMetaData;
+      // 큰 결과는 분할(partition)되어 첫 조각만 오므로, 전체 행 수보다 적으면 잘렸다고 표시한다.
+      const truncated = (meta2?.partitionInfo?.length ?? 1) > 1 || (meta2?.numRows !== undefined && meta2.numRows > rows.length);
+      return { rows, queryId: payload.statementHandle, truncated };
     },
   };
 }
@@ -460,7 +599,7 @@ export function createSplunkDriver(opts?: {
 }): DataHubDriver {
   return {
     type: 'splunk',
-    execute: async (query) => {
+    execute: async (query, meta) => {
       const baseUrl = (opts?.baseUrl ?? process.env.SPLUNK_BASE_URL ?? '').trim().replace(/\/+$/, '');
       const token = (opts?.authToken ?? process.env.SPLUNK_AUTH_TOKEN ?? '').trim();
       if (!baseUrl || !token) {
@@ -473,7 +612,8 @@ export function createSplunkDriver(opts?: {
         search: searchStr,
         exec_mode: 'oneshot',
         output_mode: 'json',
-        count: '5',
+        // 기본은 단일 집계 행 보호용으로 5행. perTarget은 호출자가 maxRows를 지정한다.
+        count: String(meta?.maxRows ?? 5),
       });
 
       const res = await doFetch(`${baseUrl}/services/search/jobs`, {
@@ -494,9 +634,12 @@ export function createSplunkDriver(opts?: {
         sid?: string;
         results?: Array<Record<string, unknown>>;
       };
+      const results = payload.results ?? [];
       return {
-        rows: payload.results ?? [],
+        rows: results,
         queryId: payload.sid,
+        // 요청한 상한까지 꽉 찼다면 더 있을 수 있다.
+        truncated: meta?.maxRows !== undefined && results.length >= meta.maxRows,
       };
     },
   };

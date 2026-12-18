@@ -118,7 +118,7 @@ export const LawRulesPanel: React.FC<LawRulesPanelProps> = ({
       <div className="hero-card section-header" style={{ marginBottom: 0 }}>
         <div>
           <h3 className="card-title" style={{ color: '#ffffff' }}>
-            <Scale size={18} style={{ color: '#38bdf8' }} /> 법령 수집 현황 및 개정 감지 (활성 규칙셋:{' '}
+            <Scale size={18} style={{ color: '#e5e5e5' }} /> 법령 수집 현황 및 개정 감지 (활성 규칙셋:{' '}
             <code>{rulesetVersion}</code>)
           </h3>
           <p className="text-sm text-muted" style={{ margin: '4px 0 0' }}>

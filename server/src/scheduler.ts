@@ -2,6 +2,7 @@ import { llmConfigured } from './engine/llm.js';
 import { runDeterministicEvaluation } from './engine/evaluator.js';
 import { syncActionItemsFromEvaluation } from './engine/actions.js';
 import type { NotificationDispatcher } from './engine/notifications.js';
+import { processDueDataRequestReminders } from './engine/reminders.js';
 import type { AuditPulseStore } from './db.js';
 import type { EvaluationRun, SchedulerStatus } from './types.js';
 
@@ -51,6 +52,7 @@ export class ContinuousMonitor {
     if (trigger === 'SCHEDULED') {
       this.lastRunAt = run.executedAt;
       this.totalRuns += 1;
+      void processDueDataRequestReminders(this.store, { notifier: this.notifier }).catch(() => {});
     }
 
     return run;

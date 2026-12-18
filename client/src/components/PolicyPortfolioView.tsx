@@ -191,7 +191,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
       <div className="hero-card section-header" style={{ marginBottom: 0 }}>
         <div>
           <h3 className="card-title" style={{ color: '#ffffff' }}>
-            <BookOpen size={18} style={{ color: '#38bdf8' }} /> 다중 사규 임포트 · 충돌/부족 분석 (Claude LLM 심층 검토)
+            <BookOpen size={18} style={{ color: '#e5e5e5' }} /> 다중 사규 임포트 · 충돌/부족 분석 (Claude LLM 심층 검토)
           </h3>
           <p className="text-sm text-muted" style={{ margin: '4px 0 0' }}>
             여러 권의 사규(.docx · .md · .txt · .html)를 임포트하면, Claude LLM이 사규 간 책임·절차·예외 충돌과
@@ -494,7 +494,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                 </div>
               ) : (
                 <div className="stack-md">
-                  <div style={{ padding: 14, background: '#eff6ff', borderRadius: 8, border: '1px solid #bfdbfe' }}>
+                  <div style={{ padding: 14, background: '#f4f4f5', borderRadius: 8, border: '1px solid #d4d4d4' }}>
                     <div className="flex-between" style={{ marginBottom: 6 }}>
                       <strong>종합 진단 요약 ({llm.model})</strong>
                       <span className="text-xs text-muted tabular">
@@ -513,7 +513,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                       <p className="text-xs text-muted">탐지된 의미적 충돌이 없습니다.</p>
                     ) : (
                       llm.semanticConflicts.map((c, idx) => (
-                        <div key={idx} style={{ border: '1px solid #fecaca', background: '#fef2f2', borderRadius: 8, padding: 12 }}>
+                        <div key={idx} style={{ border: '1px solid #a3a3a3', background: '#f4f4f5', borderRadius: 8, padding: 12 }}>
                           <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 4, flexWrap: 'wrap' }}>
                             <span className={`badge ${SEV_CLASS[c.severity]}`}>{c.severity}</span>
                             <span className="badge badge-na">{CONFLICT_CATEGORY_LABELS[c.category] ?? c.category}</span>
@@ -534,7 +534,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                               ))}
                             </ul>
                           )}
-                          <div className="text-xs" style={{ marginTop: 6, color: '#0f766e' }}>
+                          <div className="text-xs" style={{ marginTop: 6, color: '#262626' }}>
                             <strong>통일 개정안:</strong> {c.suggestedResolution}
                           </div>
                         </div>
@@ -570,7 +570,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                                 </td>
                                 <td className="text-xs">&ldquo;{a.vagueExpression}&rdquo;</td>
                                 <td className="text-xs text-muted">{a.auditRisk}</td>
-                                <td className="text-xs" style={{ color: '#0f766e' }}>
+                                <td className="text-xs" style={{ color: '#262626' }}>
                                   {a.concreteRewrite}
                                 </td>
                               </tr>
@@ -597,7 +597,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                           <p className="text-sm" style={{ margin: '4px 0' }}>
                             {g.gapDescription}
                           </p>
-                          <div className="text-xs" style={{ marginTop: 6, color: '#1d4ed8' }}>
+                          <div className="text-xs" style={{ marginTop: 6, color: '#171717' }}>
                             <strong>신설 조문 초안:</strong> {g.draftClause}
                           </div>
                         </div>
@@ -621,8 +621,8 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                     <div
                       key={c.id}
                       style={{
-                        border: c.type === 'DUPLICATE_CLAUSE' ? '1px solid #e2e8f0' : '1px solid #fecaca',
-                        background: c.type === 'DUPLICATE_CLAUSE' ? '#f8fafc' : '#fef2f2',
+                        border: c.type === 'DUPLICATE_CLAUSE' ? '1px solid #e5e5e5' : '1px solid #a3a3a3',
+                        background: c.type === 'DUPLICATE_CLAUSE' ? '#fafafa' : '#f4f4f5',
                         borderRadius: 8,
                         padding: 12,
                       }}
@@ -635,7 +635,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                       <p className="text-sm" style={{ margin: '4px 0' }}>
                         {c.summary}
                       </p>
-                      <div className="text-xs" style={{ color: '#0f766e' }}>
+                      <div className="text-xs" style={{ color: '#262626' }}>
                         <strong>권고:</strong> {c.resolutionGuide}
                       </div>
                     </div>
@@ -672,7 +672,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                               </code>
                             </td>
                             <td className="text-xs tabular">
-                              <code style={{ color: '#b91c1c' }}>
+                              <code style={{ color: '#111111', fontWeight: 700 }}>
                                 {d.requiredCondition.op} {JSON.stringify(d.requiredCondition.value)}
                               </code>
                             </td>
@@ -691,7 +691,7 @@ export const PolicyPortfolioView: React.FC<PolicyPortfolioViewProps> = ({ onPack
                   <p className="text-xs text-muted">탐지된 구법령 인용이 없습니다.</p>
                 ) : (
                   portfolio.outdatedReferences.map((o, idx) => (
-                    <div key={idx} style={{ border: '1px solid #fde68a', background: '#fffbeb', borderRadius: 8, padding: 10 }}>
+                    <div key={idx} style={{ border: '1px solid #a3a3a3', background: '#fafafa', borderRadius: 8, padding: 10 }}>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                         <span className={`badge ${SEV_CLASS[o.severity]}`}>{o.severity}</span>
                         <strong>

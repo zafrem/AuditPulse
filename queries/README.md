@@ -72,3 +72,24 @@ AGENT_DATAHUB_QUERY_PACK=queries/snowflake.prod.yaml npm run agents:datahub
 필요한 환경변수는 루트 [`.env.example`](../.env.example)의 `DataHub 수집기` 섹션을 참고하세요.
 
 > **중앙 Data Lake / SIEM이 없는 경우**: EDR·MDM·VPN·패치·SCM 솔루션이 직접 `POST /events`로 JSON을 전송해 요약 보고하는 초경량 Webhook 수신기(`npm run agents:receiver`)를 사용할 수 있습니다. 자세한 내용은 루트 [`README.md`](../README.md)를 참고하세요.
+
+
+---
+
+## 대규모 환경: 대상별 보고 (`perTarget`)
+
+계정·DB가 수백~수천 개이면 쿼리를 대상 수만큼 만들 수 없습니다. `perTarget: true`를 주면 **결과 행 1개 = 대상 1개**로 보고합니다.
+
+```yaml
+- factKey: tech.admin_mfa_enabled
+  valueKind: bool
+  perTarget: true
+  targetColumn: db_name     # 필수. 인벤토리 자산의 canonicalKey와 같게 맞추면 태그 그룹·스코프가 적용됩니다.
+  maxTargets: 5000          # 기본 5000, 최대 20000
+  query: SELECT db_name, mfa_on AS val, last_seen AS observed_at FROM {{db}}.{{schema}}.DB_STATUS
+```
+
+- 각 행은 **집계된 상태값**이어야 합니다(원문 로그 금지). 값이 512자를 넘으면 기존처럼 차단됩니다.
+- 대상 이름이 비었거나 240자 초과, 중복(어느 값이 맞는지 알 수 없음), `observed_at`이 `maxAgeHours`를 넘은 행, 값 변환 오류 행은 **그 대상만** 보고하지 않습니다. 나머지는 보고하고 건너뛴 개수를 Heartbeat 경고(`SKIPPED:<개수>:<코드>`)로 알립니다.
+- 상한 초과나 드라이버의 결과 분할(Snowflake 파티션·Splunk 행 수 상한)은 `TRUNCATED` 경고를 냅니다. 보고 가능한 대상이 하나도 없으면 해당 수집기는 판단 불가(`UNKNOWN`)로 처리됩니다.
+- `perTarget`를 쓰지 않는 쿼리는 여전히 2행 이상이면 차단됩니다.

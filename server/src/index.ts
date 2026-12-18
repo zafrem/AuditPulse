@@ -7,6 +7,7 @@ import { ContinuousMonitor } from './scheduler.js';
 import { AgentManagerCore } from './agentManager.js';
 import { NotificationDispatcher } from './engine/notifications.js';
 import { createApiRouter } from './routes.js';
+import { createExternalAssetsRouter } from './externalAssets.js';
 import { startLawSyncSchedule } from './engine/lawPipeline.js';
 import { loadLlmSettings } from './engine/llm.js';
 import { assertAuthConfigured, authenticate, parseApiTokens } from './auth.js';
@@ -78,6 +79,8 @@ export function createApp(dataDir?: string) {
     });
     next();
   });
+  // 외부 시스템(CI/CD, Terraform, CMDB 등)용 최소 권한 자산 API (WEBHOOK_INGEST 암호화 시크릿으로 별도 인증)
+  app.use('/api/v1/external/assets', createExternalAssetsRouter(store));
   app.use('/api/v1', authenticate(authConfig), createApiRouter(store, monitor, agentManager, notifier));
 
   // 빌드된 React 대시보드 정적 서빙 (프로덕션/단독 실행 지원)

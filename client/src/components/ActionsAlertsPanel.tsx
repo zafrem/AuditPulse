@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Bell, CheckCircle2, Clock, ListChecks, RefreshCw, Save, Send, AlertTriangle } from 'lucide-react';
 import { api } from '../api';
+import { DataRequestsPanel } from './DataRequestsPanel';
 import type {
   ActionItemRecord,
   ActionItemsResponse,
@@ -155,7 +156,7 @@ export const ActionsAlertsPanel: React.FC<ActionsAlertsPanelProps> = ({ onUpdate
       <div className="hero-card section-header" style={{ marginBottom: 0 }}>
         <div>
           <h3 className="card-title" style={{ color: '#ffffff' }}>
-            <ListChecks size={18} style={{ color: '#38bdf8' }} /> 개선 과제(Action Item) 트래킹 &amp; 외부 알림 자동화
+            <ListChecks size={18} style={{ color: '#e5e5e5' }} /> 개선 과제(Action Item) 트래킹 &amp; 외부 알림 자동화
           </h3>
           <p className="text-sm text-muted" style={{ margin: '4px 0 0' }}>
             미충족·만료임박·판정불가 항목을 자동으로 개선 과제로 생성하고, 충족 시 자동 해소합니다. Slack/Webhook으로
@@ -174,6 +175,9 @@ export const ActionsAlertsPanel: React.FC<ActionsAlertsPanelProps> = ({ onUpdate
 
       {notice && <div className="alert alert-success">{notice}</div>}
       {error && <div className="alert alert-error">{error}</div>}
+
+      {/* 자료 요청 및 정기 독촉 (이메일 / Slack) */}
+      <DataRequestsPanel />
 
       {/* 개선 과제 KPI */}
       <div className="kpi-grid">

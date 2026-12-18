@@ -2,7 +2,11 @@ import type {
   ActionItemRecord,
   ActionItemsResponse,
   ActionItemStatus,
+  AgentListQuery,
   AgentsOverviewResponse,
+  GroupConfigResponse,
+  GroupFactDetailResponse,
+  GroupOverviewResponse,
   ArchitectureOverviewResponse,
   ArchitectureRequestRecord,
   ArchitectureSubmission,
@@ -20,8 +24,22 @@ import type {
   PolicyMappingAnalysis,
   PolicyPortfolioLlmReview,
   PolicyPortfolioResponse,
+  AssetScopeDecision,
+  AssetTagRecord,
+  CollectorConfigItem,
+  CollectorProviderSchema,
+  DailyMetricSnapshot,
+  DataRequestRecord,
+  DataRequestStatus,
+  EffectiveAssetMetadata,
+  EmailSettings,
   InventoryRecommendationReport,
   InventorySystem,
+  ManagementStatus,
+  ReportAnalysisCommentary,
+  ScopeValue,
+  TagDefinition,
+  WeeklyDeltaSummary,
   LawGapReport,
   LlmSettings,
   LawChangeSet,
@@ -205,7 +223,44 @@ export const api = {
       body: JSON.stringify({ reviewStatus, reviewNote }),
     }),
   getEvaluations: () =>
-    request<{ latest: EvaluationRun | null; history: EvaluationHistoryItem[] }>('/api/v1/evaluations'),
+    request<{
+      latest: EvaluationRun | null;
+      history: EvaluationHistoryItem[];
+      weeklyDelta?: WeeklyDeltaSummary;
+      dailyHistory?: DailyMetricSnapshot[];
+    }>('/api/v1/evaluations'),
+  getMetricsHistory: (days = 7, limit = 30) =>
+    request<{ delta: WeeklyDeltaSummary; snapshots: DailyMetricSnapshot[] }>(`/api/v1/metrics/history?days=${days}&limit=${limit}`),
+  getReportAnalysis: (evalId: string, frameworkId?: string) => {
+    const qs = frameworkId && frameworkId !== 'all' ? `?frameworkId=${encodeURIComponent(frameworkId)}` : '';
+    return request<{ evaluationId: string; frameworkId?: string; analysis: ReportAnalysisCommentary | null }>(
+      `/api/v1/reports/${encodeURIComponent(evalId)}/analysis${qs}`,
+    );
+  },
+  saveReportAnalysis: (
+    evalId: string,
+    payload: { summary: string; keyRisks: string[]; recommendations: string[] },
+    frameworkId?: string,
+  ) => {
+    const qs = frameworkId && frameworkId !== 'all' ? `?frameworkId=${encodeURIComponent(frameworkId)}` : '';
+    return request<{ evaluationId: string; frameworkId?: string; analysis: ReportAnalysisCommentary }>(
+      `/api/v1/reports/${encodeURIComponent(evalId)}/analysis${qs}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  generateReportAnalysis: (evalId: string, frameworkId?: string) => {
+    const qs = frameworkId && frameworkId !== 'all' ? `?frameworkId=${encodeURIComponent(frameworkId)}` : '';
+    return request<{ evaluationId: string; frameworkId?: string; analysis: ReportAnalysisCommentary }>(
+      `/api/v1/reports/${encodeURIComponent(evalId)}/analysis/generate${qs}`,
+      {
+        method: 'POST',
+      },
+    );
+  },
   getEvaluationById: (id: string) => request<EvaluationRun>(`/api/v1/evaluations/${id}`),
   runEvaluationNow: () => request<EvaluationRun>('/api/v1/evaluations/run', { method: 'POST' }),
   getLaws: () =>
@@ -306,7 +361,7 @@ export const api = {
   downloadPolicyPortfolioReport: (format: 'md' | 'json') =>
     api.downloadFile(`/api/v1/policy-mapper/portfolio/report?format=${format}`, `policy-portfolio.${format}`),
   getLlmSettings: () => request<LlmSettings>('/api/v1/settings/llm'),
-  saveLlmSettings: (patch: Partial<LlmSettings>) =>
+  saveLlmSettings: (patch: Partial<LlmSettings> & { apiKey?: string; clearApiKey?: boolean }) =>
     request<LlmSettings>('/api/v1/settings/llm', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -370,7 +425,20 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
-  getInventory: () => request<{ systems: InventorySystem[]; types: string[]; environments: string[] }>('/api/v1/inventory'),
+  getInventory: (params?: { status?: string; tag?: string; include?: 'effective' }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.tag) qs.set('tag', params.tag);
+    if (params?.include) qs.set('include', params.include);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      systems: InventorySystem[];
+      types: string[];
+      environments: string[];
+      managementStatuses?: ManagementStatus[];
+      effective?: Record<string, EffectiveAssetMetadata>;
+    }>(`/api/v1/inventory${suffix}`);
+  },
   getInventoryRecommendations: () => request<InventoryRecommendationReport>('/api/v1/inventory/recommendations'),
   saveInventory: (payload: Omit<InventorySystem, 'id'>, id?: string) =>
     request<InventorySystem>(id ? `/api/v1/inventory/${id}` : '/api/v1/inventory', {
@@ -379,6 +447,108 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteInventory: (id: string) => request<{ deleted: string }>(`/api/v1/inventory/${id}`, { method: 'DELETE' }),
+  getTagDefinitions: (onlyEnabled = false) =>
+    request<{
+      definitions: TagDefinition[];
+      valueTypes: string[];
+      authorities: string[];
+      scopeValues: ScopeValue[];
+    }>(`/api/v1/tag-definitions${onlyEnabled ? '?enabled=true' : ''}`),
+  createTagDefinition: (payload: Partial<TagDefinition> & { key: string; label: string }) =>
+    request<TagDefinition>('/api/v1/tag-definitions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  updateTagDefinition: (key: string, payload: Partial<TagDefinition>) =>
+    request<TagDefinition>(`/api/v1/tag-definitions/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteTagDefinition: (key: string) =>
+    request<{ deleted: string }>(`/api/v1/tag-definitions/${encodeURIComponent(key)}`, { method: 'DELETE' }),
+  getAssetEffective: (id: string) =>
+    request<{
+      asset: InventorySystem;
+      effective: EffectiveAssetMetadata;
+      ownTags: AssetTagRecord[];
+      ownScopes: AssetScopeDecision[];
+    }>(`/api/v1/inventory/${encodeURIComponent(id)}/effective`),
+  saveAssetTags: (id: string, tags: Record<string, unknown>) =>
+    request<{ effective: EffectiveAssetMetadata }>(`/api/v1/inventory/${encodeURIComponent(id)}/tags`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags }),
+    }),
+  saveAssetScope: (id: string, frameworkId: string, payload: { scope: ScopeValue; rationale: string; reviewBy?: string | null }) =>
+    request<AssetScopeDecision>(`/api/v1/inventory/${encodeURIComponent(id)}/scopes/${encodeURIComponent(frameworkId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteAssetScope: (id: string, frameworkId: string) =>
+    request<{ deleted: string }>(`/api/v1/inventory/${encodeURIComponent(id)}/scopes/${encodeURIComponent(frameworkId)}`, {
+      method: 'DELETE',
+    }),
+  getCollectorConfigs: () =>
+    request<{ configs: CollectorConfigItem[]; schemas: CollectorProviderSchema[] }>('/api/v1/collector-configs'),
+  saveCollectorConfig: (
+    payload: {
+      name: string;
+      provider?: string;
+      enabled?: boolean;
+      scheduleCron?: string;
+      config?: Record<string, string>;
+      secrets?: Record<string, string>;
+      clearSecrets?: string[];
+      note?: string;
+    },
+    id?: string,
+  ) =>
+    request<CollectorConfigItem>(id ? `/api/v1/collector-configs/${encodeURIComponent(id)}` : '/api/v1/collector-configs', {
+      method: id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteCollectorConfig: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/collector-configs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getDataRequests: (status?: string) =>
+    request<{ requests: DataRequestRecord[] }>(`/api/v1/data-requests${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  createDataRequest: (payload: Record<string, unknown>) =>
+    request<{ request: DataRequestRecord; delivery: unknown }>('/api/v1/data-requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  updateDataRequest: (id: string, patch: { status?: DataRequestStatus; responseNote?: string; reminderIntervalHours?: number; dueDate?: string }) =>
+    request<{ request: DataRequestRecord }>(`/api/v1/data-requests/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  deleteDataRequest: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/data-requests/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  remindDataRequest: (id: string) =>
+    request<{ request: DataRequestRecord; delivery: { slack?: { status: string; message: string }; email?: { status: string; message: string } } }>(
+      `/api/v1/data-requests/${encodeURIComponent(id)}/remind`,
+      { method: 'POST' },
+    ),
+  remindDueDataRequests: () =>
+    request<{ processed: number }>('/api/v1/data-requests/remind-due', { method: 'POST' }),
+  getEmailSettings: () => request<EmailSettings>('/api/v1/settings/email'),
+  saveEmailSettings: (patch: Partial<EmailSettings> & { password?: string; clearPassword?: boolean }) =>
+    request<EmailSettings>('/api/v1/settings/email', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  testEmailSettings: (to: string) =>
+    request<{ status: string; message: string }>('/api/v1/settings/email/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to }),
+    }),
   getAuditLogs: () => request<{ logs: AuditLogEntry[] }>('/api/v1/audit-logs'),
   verifyAuditLogs: () =>
     request<{
@@ -427,7 +597,28 @@ export const api = {
     }),
   downloadEvidence: (factKey: string, fileName: string) =>
     api.downloadFile(`/api/v1/posture/evidence/${encodeURIComponent(factKey)}/download`, fileName),
-  getAgents: () => request<AgentsOverviewResponse>('/api/v1/agents'),
+  getAgents: (query: AgentListQuery = {}) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== '') qs.set(k, String(v));
+    const suffix = qs.toString();
+    return request<AgentsOverviewResponse>(`/api/v1/agents${suffix ? `?${suffix}` : ''}`);
+  },
+  getAgentGroups: (params: { groupBy?: string[]; factKey?: string; frameworkId?: string; topN?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.groupBy?.length) qs.set('groupBy', params.groupBy.join(','));
+    if (params.factKey) qs.set('factKey', params.factKey);
+    if (params.frameworkId) qs.set('frameworkId', params.frameworkId);
+    if (params.topN) qs.set('topN', String(params.topN));
+    const suffix = qs.toString();
+    return request<GroupOverviewResponse | GroupFactDetailResponse>(`/api/v1/agents/groups${suffix ? `?${suffix}` : ''}`);
+  },
+  getGroupConfig: () => request<GroupConfigResponse>('/api/v1/groups/config'),
+  saveGroupConfig: (groupBy: string[]) =>
+    request<{ groupBy: string[] }>('/api/v1/groups/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ groupBy }),
+    }),
   getActions: () => request<ActionItemsResponse>('/api/v1/actions'),
   getArchitectureRequests: () => request<ArchitectureOverviewResponse>('/api/v1/architecture/requests'),
   createArchitectureRequest: (payload: {
@@ -503,8 +694,12 @@ export const api = {
   getSample: (name: 'aws-json' | 'infra-yaml') =>
     request<{ fileName: string; format: 'json' | 'yaml'; content: string }>(`/api/v1/samples/${name}`),
   /** 인증 헤더가 필요하므로 앵커 링크 대신 fetch → Blob 다운로드를 사용한다. */
-  downloadReport: async (evalId: string, format: 'pdf' | 'xlsx' | 'csv' | 'json' | 'md') =>
-    api.downloadFile(`/api/v1/reports/${encodeURIComponent(evalId)}?format=${format}`, `report.${format}`),
+  downloadReport: async (evalId: string, format: 'pdf' | 'xlsx' | 'csv' | 'json' | 'md', frameworkId?: string) => {
+    const fw = frameworkId && frameworkId !== 'all' ? frameworkId : '';
+    const fwQs = fw ? `&frameworkId=${encodeURIComponent(fw)}` : '';
+    const namePrefix = fw ? `report-${fw}` : 'report';
+    return api.downloadFile(`/api/v1/reports/${encodeURIComponent(evalId)}?format=${format}${fwQs}`, `${namePrefix}.${format}`);
+  },
   /** 심사 제출 자료(운영현황·명세서·기준별 이행 증적) */
   downloadCertification: async (format: 'xlsx' | 'md') =>
     api.downloadFile(`/api/v1/certification/package?format=${format}`, `certification.${format}`),

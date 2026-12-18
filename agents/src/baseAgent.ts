@@ -115,6 +115,17 @@ function unaryCall<T>(
   });
 }
 
+/** 기준 주기(초)에 ±percent% 무작위 지터를 더한 대기 시간(ms). percent는 0~50으로 제한한다. */
+export function jitteredIntervalMs(
+  baseSec: number,
+  percent = Number(process.env.AGENT_COLLECT_JITTER_PERCENT ?? 10),
+  random: () => number = Math.random,
+): number {
+  const p = Number.isFinite(percent) ? Math.min(50, Math.max(0, percent)) : 10;
+  const factor = 1 + ((random() * 2 - 1) * p) / 100;
+  return Math.round(baseSec * 1000 * factor);
+}
+
 export async function runCollectorAgent(
   def: AgentDefinition,
   options?: { once?: boolean; address?: string; enrollmentToken?: string },
@@ -282,9 +293,17 @@ export async function runCollectorAgent(
     sendHeartbeat().catch((err) => console.error(`[${def.displayName}] Heartbeat 오류:`, err.message));
   }, hbSec * 1000);
 
-  setInterval(() => {
-    collectAndReport().catch((err) => console.error(`[${def.displayName}] 수집 오류:`, err.message));
-  }, collectSec * 1000);
+  // 수천 대가 같은 주기로 동시에 보고하지 않도록 매 주기에 ±지터를 준다(AGENT_COLLECT_JITTER_PERCENT, 기본 10%).
+  const scheduleCollect = () => {
+    const t = setTimeout(() => {
+      collectAndReport()
+        .catch((err) => console.error(`[${def.displayName}] 수집 오류:`, err.message))
+        .finally(scheduleCollect);
+    }, jitteredIntervalMs(collectSec));
+    t.unref?.();
+    // 프로세스를 살려 두는 것은 Heartbeat 타이머이므로 수집 타이머는 unref해도 된다.
+  };
+  scheduleCollect();
 
   console.log(`[${def.displayName}] 상시 수집 모드 대기 중 (Heartbeat ${hbSec}초 / 수집 ${collectSec}초)`);
   return {

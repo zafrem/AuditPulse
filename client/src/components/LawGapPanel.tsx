@@ -10,6 +10,8 @@ export const LawGapPanel: React.FC = () => {
   const [report, setReport] = useState<LawGapReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setSettings(await api.getLlmSettings());
@@ -21,10 +23,17 @@ export const LawGapPanel: React.FC = () => {
     load().catch(() => {});
   }, [load]);
 
-  const update = async (patch: Partial<LlmSettings>) => {
+  const update = async (patch: Partial<LlmSettings> & { apiKey?: string; clearApiKey?: boolean }) => {
     setError(null);
+    setKeyNotice(null);
     try {
       setSettings(await api.saveLlmSettings(patch));
+      if (patch.apiKey) {
+        setApiKeyDraft('');
+        setKeyNotice('Claude API 키를 AES-256-GCM으로 암호화해 저장했습니다.');
+      } else if (patch.clearApiKey) {
+        setKeyNotice('저장된 Claude API 키를 삭제했습니다.');
+      }
     } catch (e) {
       setError((e as Error).message);
     }
@@ -52,9 +61,44 @@ export const LawGapPanel: React.FC = () => {
       </h3>
 
       <div className="stack-sm">
-        <p className="text-sm">
-          API 키: {settings.apiKeyConfigured ? '설정됨' : <strong>미설정 — 서버 .env의 ANTHROPIC_API_KEY에 입력하세요</strong>}
-        </p>
+        <div className="stack-sm">
+          <div className="text-sm" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span>Claude API 키:</span>
+            {settings.apiKeySource === 'STORED_ENCRYPTED' ? (
+              <span className="badge badge-pass">암호화 저장됨 {settings.apiKeyMasked || ''}</span>
+            ) : settings.apiKeySource === 'ENV' ? (
+              <span className="badge badge-na">환경변수 사용 중 {settings.apiKeyMasked || ''}</span>
+            ) : (
+              <span className="badge badge-warn">미설정</span>
+            )}
+            <span className="text-xs text-muted">(AES-256-GCM 암호화 보관 · 조회 시 마스킹)</span>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <input
+              type="password"
+              autoComplete="new-password"
+              className="input-text"
+              style={{ maxWidth: 320 }}
+              value={apiKeyDraft}
+              onChange={(e) => setApiKeyDraft(e.target.value)}
+              placeholder="sk-ant-... (새 키 입력 시 암호화 저장)"
+            />
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              disabled={!apiKeyDraft.trim()}
+              onClick={() => void update({ apiKey: apiKeyDraft.trim() })}
+            >
+              암호화 저장
+            </button>
+            {settings.apiKeySource === 'STORED_ENCRYPTED' && (
+              <button type="button" className="btn btn-xs btn-danger" onClick={() => void update({ clearApiKey: true })}>
+                저장된 키 삭제
+              </button>
+            )}
+          </div>
+          {keyNotice && <div className="alert alert-info text-xs">{keyNotice}</div>}
+        </div>
         <label className="text-sm">
           <input type="checkbox" checked={settings.enabled} onChange={(e) => update({ enabled: e.target.checked })} /> LLM 기능 사용
         </label>

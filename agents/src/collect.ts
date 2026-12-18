@@ -21,10 +21,18 @@ export class CollectorSkip extends Error {
   }
 }
 
+/**
+ * 수집 결과. 일부 대상만 실패한 경우(예: 계정 30개 중 2개 접근 거부) 성공분은 보고하면서
+ * `warningCode`로 Heartbeat 상태를 WARNING으로 올릴 수 있다.
+ */
+export type CollectorOutput =
+  | AgentObservationInput[]
+  | { observations: AgentObservationInput[]; warningCode?: string };
+
 export interface Collector {
   /** proto CollectorHealth.collector_name (capabilities와 동일 값) */
   name: string;
-  run: () => Promise<AgentObservationInput[]> | AgentObservationInput[];
+  run: () => Promise<CollectorOutput> | CollectorOutput;
 }
 
 export type CollectorState = 'COLLECTOR_STATE_OK' | 'COLLECTOR_STATE_WARNING' | 'COLLECTOR_STATE_ERROR';
@@ -62,12 +70,14 @@ export async function runCollectors(collectors: Collector[], now = new Date()): 
   for (const c of collectors) {
     try {
       const out = await c.run();
-      observations.push(...out);
+      const list = Array.isArray(out) ? out : out.observations;
+      const warningCode = Array.isArray(out) ? '' : (out.warningCode ?? '');
+      observations.push(...list);
       health.push({
         collectorName: c.name,
-        state: 'COLLECTOR_STATE_OK',
+        state: warningCode ? 'COLLECTOR_STATE_WARNING' : 'COLLECTOR_STATE_OK',
         lastCollectedAt: now.toISOString(),
-        errorCode: '',
+        errorCode: warningCode.replace(/[^A-Za-z0-9_.:/-]/g, '_').slice(0, 64),
       });
     } catch (err) {
       health.push({

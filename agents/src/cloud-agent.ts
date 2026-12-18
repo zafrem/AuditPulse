@@ -2,6 +2,13 @@ import os from 'node:os';
 import { runCollectorAgent, type AgentDefinition } from './baseAgent.js';
 import { isDemoMode } from './collect.js';
 import { AWS_COLLECTOR_NAMES, awsCollectors, createAwsClients, type AwsClients } from './collectors/aws.js';
+import {
+  awsMultiAccountCollectors,
+  createAssumeRoleClientFactory,
+  loadAwsAccounts,
+  type AwsAccountConfig,
+  type AwsClientFactory,
+} from './collectors/awsMulti.js';
 
 
 /** 데모/시연 전용: 고정값(및 --drift 시 취약 상태)을 보고한다. 실제 환경 점검이 아니다. */
@@ -137,10 +144,38 @@ export function createCloudAgentDefinition(clients: AwsClients = createAwsClient
   };
 }
 
+/**
+ * 다계정 Cloud(AWS) 에이전트: 에이전트 1개가 `AGENT_AWS_ACCOUNTS`(또는 `AGENT_AWS_ACCOUNTS_FILE`)의 모든 계정을
+ * AssumeRole(`AGENT_AWS_ASSUME_ROLE_NAME`, 기본 AuditPulseReadOnly)로 순회한다. 관측 대상은 `account:<ID>`로 보고된다.
+ * 인벤토리 자산의 canonicalKey를 같은 값으로 두면 서버가 태그 그룹·스코프를 적용한다.
+ */
+export function createMultiAccountCloudAgentDefinition(
+  accounts: AwsAccountConfig[],
+  clientFor: AwsClientFactory = createAssumeRoleClientFactory(),
+  opts?: { sleep?: (ms: number) => Promise<void> },
+): AgentDefinition {
+  const region = process.env.AWS_REGION ?? 'ap-northeast-2';
+  return {
+    hostIdentifier: process.env.AGENT_HOST_ID ?? `aws-multi-${region}`,
+    displayName: `Cloud Agent (AWS ${accounts.length} accounts · ${region})`,
+    agentType: 'AGENT_TYPE_CLOUD_AWS',
+    networkZone: 'NETWORK_ZONE_CLOUD_VPC',
+    capabilities: [...AWS_COLLECTOR_NAMES],
+    labels: { provider: 'aws', region, mode: 'live', accounts: String(accounts.length), reporter: os.hostname() },
+    collectors: awsMultiAccountCollectors(accounts, clientFor, { sleep: opts?.sleep }),
+  };
+}
+
 const isMain = import.meta.url === `file://${process.argv[1]}`;
 if (isMain) {
   const drift = process.argv.includes('--drift') || process.env.AGENT_DRIFT === 'true';
-  runCollectorAgent(isDemoMode() ? createCloudDemoDefinition(drift) : createCloudAgentDefinition()).catch((err) => {
+  const accounts = isDemoMode() ? [] : loadAwsAccounts();
+  const definition = isDemoMode()
+    ? createCloudDemoDefinition(drift)
+    : accounts.length > 0
+      ? createMultiAccountCloudAgentDefinition(accounts)
+      : createCloudAgentDefinition();
+  runCollectorAgent(definition).catch((err) => {
     console.error('[Cloud Agent] 실행 실패:', err);
     process.exit(1);
   });

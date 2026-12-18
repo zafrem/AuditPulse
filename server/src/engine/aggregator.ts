@@ -41,24 +41,33 @@ export function resolveAggregationMode(
   return 'LATEST';
 }
 
+/** 오래된 관측값(죽은/오프라인 에이전트의 마지막 보고)을 걸러낸다. */
+export function filterFreshObservations(
+  observations: AgentFactObservationRecord[],
+  now: Date = new Date(),
+): AgentFactObservationRecord[] {
+  const maxAge = FACT_MAX_AGE_MS.AGENT_GRPC;
+  if (maxAge === null) return observations;
+  return observations.filter((o) => {
+    const t = Date.parse(o.collectedAt);
+    return !Number.isNaN(t) && now.getTime() - t <= maxAge;
+  });
+}
+
 /**
  * 다중 에이전트 수집 팩트의 결정론적 보수적 집계 (Worst-Case / Weakest-Link Aggregation)
+ * @param opts.maxListed 지정하면 요약의 weakestAgents/allAgents를 이 개수로 자른다(대규모용). 판정 값에는 영향 없음.
  */
 export function aggregateAgentFacts(
   observations: AgentFactObservationRecord[],
   now: Date = new Date(),
+  opts?: { maxListed?: number },
 ): {
   factUpdates: Record<string, FactEntry>;
   summaries: AggregatedFactSummary[];
 } {
-  // 오래된 관측값(죽은/오프라인 에이전트의 마지막 보고)은 집계에서 제외한다.
-  const maxAge = FACT_MAX_AGE_MS.AGENT_GRPC;
-  if (maxAge !== null) {
-    observations = observations.filter((o) => {
-      const t = Date.parse(o.collectedAt);
-      return !Number.isNaN(t) && now.getTime() - t <= maxAge;
-    });
-  }
+  observations = filterFreshObservations(observations, now);
+  const cap = opts?.maxListed && opts.maxListed > 0 ? opts.maxListed : null;
 
   const byFact = new Map<string, AgentFactObservationRecord[]>();
   for (const obs of observations) {
@@ -127,7 +136,8 @@ export function aggregateAgentFacts(
       aggregationMode: mode,
       aggregatedValue,
       contributingCount: list.length,
-      weakestAgents: weakest.map((w) => ({
+      weakestTotal: weakest.length,
+      weakestAgents: (cap ? weakest.slice(0, cap) : weakest).map((w) => ({
         agentId: w.agentId,
         displayName: w.displayName,
         hostIdentifier: w.hostIdentifier,
@@ -137,10 +147,11 @@ export function aggregateAgentFacts(
         collectedAt: w.collectedAt,
         evidenceSha256: w.evidenceSha256,
       })),
-      allAgents: list.map((o) => ({
+      allAgents: (cap ? list.slice(0, cap) : list).map((o) => ({
         agentId: o.agentId,
         displayName: o.displayName,
         hostIdentifier: o.hostIdentifier,
+        targetResource: o.targetResource,
         value: o.value,
         collectedAt: o.collectedAt,
       })),

@@ -1,3 +1,19 @@
+import { generateGroupToken, hashToken, validateEnrollmentTokenInput } from './engine/enrollmentTokens.js';
+import {
+  DEFAULT_AGENT_LIMIT,
+  MAX_AGENT_LIMIT,
+  filterAgents,
+  sortAgentsAbnormalFirst,
+  summarizeAgentFleet,
+  type HealthFilter,
+} from './engine/agentFleet.js';
+import {
+  DEFAULT_GROUP_BY,
+  DEFAULT_TOP_N,
+  MAX_GROUP_BY_KEYS,
+  MAX_TOP_N,
+  validateGroupBy,
+} from './engine/groupAggregation.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,11 +26,47 @@ import { runDeterministicEvaluation } from './engine/evaluator.js';
 import { readLawMarkdownContent } from './engine/lawSync.js';
 import { runLawSync } from './engine/lawPipeline.js';
 import { validateRule } from './engine/ruleValidation.js';
-import { apiKeyPresent, getRuntimeLlmSettings, saveLlmSettings } from './engine/llm.js';
+import { apiKeyPresent, clearLlmApiKey, getLlmApiKeyStatus, getRuntimeLlmSettings, saveLlmApiKey, saveLlmSettings } from './engine/llm.js';
 import { approveTemplate, checklistToMarkdown, fillTemplates, generateLawTemplate, listTemplates, readTemplate } from './engine/lawTemplate.js';
 import { getLlmUsage } from './engine/llm.js';
 import { verifyAuditExport } from './auditExport.js';
-import { ENVIRONMENTS, recommendInventory, SYSTEM_TYPES, validateInventoryInput } from './engine/inventory.js';
+import {
+  ENVIRONMENTS,
+  MANAGEMENT_STATUSES,
+  recommendInventory,
+  SYSTEM_TYPES,
+  validateInventoryInput,
+} from './engine/inventory.js';
+import {
+  SCOPE_VALUES,
+  TAG_AUTHORITIES,
+  TAG_VALUE_TYPES,
+  computeEffectiveAssetMetadata,
+  detectParentCycle,
+  matchesTagFilter,
+  validateScopeDecisionInput,
+  validateTagDefinitionInput,
+  validateTagValue,
+  type TagValue,
+} from './engine/assetTags.js';
+import {
+  COLLECTOR_PROVIDER_SCHEMAS,
+  prepareCollectorConfigSave,
+  toPublicCollectorConfig,
+} from './engine/collectorConfig.js';
+import {
+  DATA_REQUEST_CATEGORIES,
+  DATA_REQUEST_CHANNELS,
+  DATA_REQUEST_STATUSES,
+  loadEmailSettings,
+  processDueDataRequestReminders,
+  saveEmailSettings,
+  sendDataRequestReminder,
+  sendEmailMessage,
+  toPublicEmailSettings,
+  validateDataRequestInput,
+  type DataRequestStatus,
+} from './engine/reminders.js';
 import { buildProvenance } from './engine/provenance.js';
 import { lawGapReportToMarkdown, runLawGapAnalysis } from './engine/lawGapAnalysis.js';
 import { computeCoverage, loadControlMaster } from './engine/controls.js';
@@ -25,6 +77,7 @@ import {
   generateFrameworkMarkdownReport,
   getFrameworkPack,
   listFrameworkPacks,
+  projectFrameworkViewToEvaluationRun,
 } from './engine/frameworks.js';
 import {
   buildArchitectureAggregation,
@@ -55,7 +108,13 @@ import {
 import { buildCertificationPackage, generateCertificationExcel, generateCertificationMarkdown } from './reports/certification.js';
 import { OVERRIDE_REASON_CODES, mergeFacts } from './engine/merge.js';
 import type { EvaluationRule, OverrideReasonCode, PolicyDocumentRecord } from './types.js';
-import { generatePdfReport } from './reports/pdf.js';
+import { generatePdfReport, type PdfFrameworkRow } from './reports/pdf.js';
+import {
+  generateClaudeReportAnalysis,
+  loadReportAnalysis,
+  saveReportAnalysis,
+  validateReportAnalysisInput,
+} from './engine/reportAnalysis.js';
 import { generateCsvReport, generateExcelReport } from './reports/excel.js';
 import { generateJsonReport, generateMarkdownReport } from './reports/text.js';
 import {
@@ -564,10 +623,23 @@ export function createApiRouter(
   });
 
   // 7. 평가 실행 이력 및 최신 결과 조회
-  router.get('/evaluations', authorize(...ALL_ROLES), (req, res) => {
+  router.get('/evaluations', authorize(...ALL_ROLES), (_req, res) => {
     const latest = store.getLatestEvaluationRun();
     const history = store.listEvaluationRuns(25);
-    res.json({ latest, history });
+    const weeklyDelta = store.getPeriodDelta(7);
+    const dailyHistory = store.listDailyMetricSnapshots(14);
+    res.json({ latest, history, weeklyDelta, dailyHistory });
+  });
+
+  router.get('/metrics/history', authorize(...ALL_ROLES), (req, res) => {
+    const rawDays = Number(req.query.days ?? 7);
+    const days = Number.isFinite(rawDays) ? Math.min(Math.max(Math.round(rawDays), 1), 365) : 7;
+    const rawLimit = Number(req.query.limit ?? Math.max(days + 1, 14));
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.round(rawLimit), 1), 365) : 30;
+    res.json({
+      delta: store.getPeriodDelta(days),
+      snapshots: store.listDailyMetricSnapshots(limit),
+    });
   });
 
   router.get('/evaluations/:id', authorize(...ALL_ROLES), (req, res) => {
@@ -625,13 +697,24 @@ export function createApiRouter(
     const packs = listFrameworkPacks();
     const latest = store.getLatestEvaluationRun();
     const posture = latest ? store.getCurrentPosture() : undefined;
+    const periodDelta = store.getPeriodDelta(7);
     const frameworks = packs.map((pack) => {
       const projection = latest ? evaluateFrameworkFromRun(pack, latest, posture) : null;
+      const fwDelta = periodDelta.hasBaseline ? periodDelta.frameworkDeltas[pack.manifest.id] : undefined;
       return {
         id: pack.manifest.id,
         name: pack.manifest.name,
         shortName: pack.manifest.shortName,
         version: pack.manifest.version,
+        weeklyDelta: fwDelta
+          ? {
+              delta: fwDelta.delta,
+              baseline: fwDelta.baseline,
+              baselineDate: periodDelta.baselineDate,
+              actualDaysDiff: periodDelta.actualDaysDiff,
+              isFullWindow: periodDelta.isFullWindow,
+            }
+          : null,
         jurisdiction: pack.manifest.jurisdiction,
         category: pack.manifest.category,
         isDefault: Boolean(pack.manifest.isDefault),
@@ -1211,9 +1294,117 @@ export function createApiRouter(
     }
   });
 
-  // 9. 멀티포맷 리포트 다운로드 (PDF / Excel / CSV / JSON / Markdown)
+  // 9-a. 리포트 상단 종합 분석 코멘트 조회 / 저장 / Claude AI 자동 생성 (?frameworkId= 선택)
+  router.get('/reports/:evalId/analysis', authorize(...ALL_ROLES), (req, res) => {
+    const run =
+      req.params.evalId === 'latest' ? store.getLatestEvaluationRun() : store.getEvaluationRunById(String(req.params.evalId));
+    if (!run) {
+      res.status(404).json({ message: '평가 결과를 찾을 수 없습니다.' });
+      return;
+    }
+    const fwId = typeof req.query.frameworkId === 'string' && req.query.frameworkId.trim() && req.query.frameworkId !== 'all'
+      ? req.query.frameworkId.trim()
+      : undefined;
+    const analysis = loadReportAnalysis(store, run.id, fwId);
+    res.json({ evaluationId: run.id, frameworkId: fwId ?? 'all', analysis });
+  });
+
+  router.put('/reports/:evalId/analysis', authorize(...WRITE_POSTURE_ROLES), (req, res) => {
+    const run =
+      req.params.evalId === 'latest' ? store.getLatestEvaluationRun() : store.getEvaluationRunById(String(req.params.evalId));
+    if (!run) {
+      res.status(404).json({ message: '평가 결과를 찾을 수 없습니다.' });
+      return;
+    }
+    const fwId = typeof req.query.frameworkId === 'string' && req.query.frameworkId.trim() && req.query.frameworkId !== 'all'
+      ? req.query.frameworkId.trim()
+      : undefined;
+    const parsed = validateReportAnalysisInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    const saved = saveReportAnalysis(
+      store,
+      run.id,
+      { ...parsed.value, source: 'MANUAL', frameworkId: fwId },
+      actorName(req),
+    );
+    store.addAuditLog(actorName(req), 'REPORT_ANALYSIS_UPDATED', run.id, `source=MANUAL, framework=${fwId ?? 'all'}`);
+    res.json({ evaluationId: run.id, frameworkId: fwId ?? 'all', analysis: saved });
+  });
+
+  router.post('/reports/:evalId/analysis/generate', authorize(...COMPLIANCE_ROLES), async (req, res) => {
+    const run =
+      req.params.evalId === 'latest' ? store.getLatestEvaluationRun() : store.getEvaluationRunById(String(req.params.evalId));
+    if (!run) {
+      res.status(404).json({ message: '평가 결과를 찾을 수 없습니다.' });
+      return;
+    }
+    const fwId = typeof req.query.frameworkId === 'string' && req.query.frameworkId.trim() && req.query.frameworkId !== 'all'
+      ? req.query.frameworkId.trim()
+      : undefined;
+    const weeklyDelta = store.getPeriodDelta(7);
+    const posture = store.getCurrentPosture() ?? undefined;
+
+    let targetRun = run;
+    let scopeLabel: string | undefined;
+    let fwSummaries: Array<{ shortName: string; complianceRate: number; delta?: number | null }>;
+    if (fwId) {
+      const pack = getFrameworkPack(fwId);
+      if (!pack) {
+        res.status(404).json({ message: `프레임워크 팩을 찾을 수 없습니다: ${fwId}` });
+        return;
+      }
+      const view = evaluateFrameworkFromRun(pack, run, posture);
+      targetRun = projectFrameworkViewToEvaluationRun(view, run);
+      scopeLabel = `${pack.manifest.shortName} (${pack.manifest.name})`;
+      fwSummaries = [
+        {
+          shortName: pack.manifest.shortName,
+          complianceRate: view.summary.complianceRate,
+          delta: weeklyDelta.hasBaseline ? weeklyDelta.frameworkDeltas[pack.manifest.id]?.delta ?? null : null,
+        },
+      ];
+    } else {
+      fwSummaries = listFrameworkPacks().map((pack) => {
+        const proj = evaluateFrameworkFromRun(pack, run, posture);
+        return {
+          shortName: pack.manifest.shortName,
+          complianceRate: proj.summary.complianceRate,
+          delta: weeklyDelta.hasBaseline ? weeklyDelta.frameworkDeltas[pack.manifest.id]?.delta ?? null : null,
+        };
+      });
+    }
+
+    const gen = await generateClaudeReportAnalysis(targetRun, weeklyDelta, fwSummaries, { scopeLabel });
+    if (!gen.ok) {
+      res.status(gen.status).json({ message: gen.message });
+      return;
+    }
+    const saved = saveReportAnalysis(
+      store,
+      run.id,
+      {
+        summary: gen.value.summary,
+        keyRisks: gen.value.keyRisks,
+        recommendations: gen.value.recommendations,
+        source: 'CLAUDE',
+        model: gen.value.model,
+        frameworkId: fwId,
+      },
+      actorName(req),
+    );
+    store.addAuditLog(actorName(req), 'REPORT_ANALYSIS_GENERATED', run.id, `source=CLAUDE, framework=${fwId ?? 'all'}, model=${gen.value.model}`);
+    res.json({ evaluationId: run.id, frameworkId: fwId ?? 'all', analysis: saved });
+  });
+
+  // 9. 멀티포맷 리포트 다운로드 (PDF / Excel / CSV / JSON / Markdown, ?frameworkId= 선택)
   router.get('/reports/:evalId', authorize(...ALL_ROLES), async (req, res) => {
     const format = String(req.query.format ?? 'pdf').toLowerCase();
+    const fwId = typeof req.query.frameworkId === 'string' && req.query.frameworkId.trim() && req.query.frameworkId !== 'all'
+      ? req.query.frameworkId.trim()
+      : undefined;
     const run =
       req.params.evalId === 'latest' ? store.getLatestEvaluationRun() : store.getEvaluationRunById(String(req.params.evalId));
 
@@ -1224,12 +1415,63 @@ export function createApiRouter(
 
     const lawBaselines = store.getLawBaselines();
     const provenance = buildProvenance(store, run);
-    const baseName = `AuditPulse-ISMSP-${run.id}`;
+    const posture = store.getCurrentPosture() ?? undefined;
+
+    let targetRun = run;
+    let selectedPack = fwId ? getFrameworkPack(fwId) : null;
+    if (fwId && !selectedPack) {
+      res.status(404).json({ message: `프레임워크 팩을 찾을 수 없습니다: ${fwId}` });
+      return;
+    }
+    if (selectedPack) {
+      const view = evaluateFrameworkFromRun(selectedPack, run, posture);
+      targetRun = projectFrameworkViewToEvaluationRun(view, run);
+    }
+
+    const safeFwSlug = selectedPack ? selectedPack.manifest.id.replace(/[^a-zA-Z0-9_-]/g, '') : 'ALL';
+    const baseName = `AuditPulse-${safeFwSlug}-${run.id}`;
 
     try {
       if (format === 'pdf') {
-        const pdfBuffer = await generatePdfReport(run, lawBaselines, provenance);
-        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, 'format=PDF');
+        const analysis =
+          req.query.includeAnalysis === 'false'
+            ? null
+            : loadReportAnalysis(store, run.id, fwId) ?? (fwId ? null : loadReportAnalysis(store, run.id));
+        const weeklyDelta = store.getPeriodDelta(7);
+        const frameworks: PdfFrameworkRow[] = listFrameworkPacks().map((pack) => {
+          const proj = evaluateFrameworkFromRun(pack, run, posture);
+          return {
+            id: pack.manifest.id,
+            shortName: pack.manifest.shortName,
+            name: pack.manifest.name,
+            jurisdiction: pack.manifest.jurisdiction,
+            complianceRate: proj.summary.complianceRate,
+            passCount: proj.summary.passCount,
+            warnCount: proj.summary.warnCount,
+            failCount: proj.summary.failCount + proj.summary.partialCount,
+            unknownCount: proj.summary.unknownCount ?? 0,
+            delta: weeklyDelta.hasBaseline ? weeklyDelta.frameworkDeltas[pack.manifest.id]?.delta ?? null : null,
+          };
+        });
+        const pdfWeeklyDelta =
+          selectedPack && weeklyDelta.hasBaseline
+            ? {
+                ...weeklyDelta,
+                complianceRateDelta: weeklyDelta.frameworkDeltas[selectedPack.manifest.id]?.delta ?? null,
+                passDelta: null,
+                failDelta: null,
+                warnDelta: null,
+              }
+            : weeklyDelta;
+        const pdfBuffer = await generatePdfReport(targetRun, lawBaselines, provenance, {
+          analysis,
+          weeklyDelta: pdfWeeklyDelta,
+          frameworks,
+          hideFrameworkTable: Boolean(selectedPack),
+          reportTitle: selectedPack ? `AuditPulse ${selectedPack.manifest.shortName} 진단 리포트` : undefined,
+          domainHeading: selectedPack ? `${selectedPack.manifest.shortName} 영역별 준수 현황` : undefined,
+        });
+        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, `format=PDF, framework=${fwId ?? 'all'}, hasAnalysis=${Boolean(analysis)}`);
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename="${baseName}.pdf"`);
         res.send(pdfBuffer);
@@ -1237,8 +1479,8 @@ export function createApiRouter(
       }
 
       if (format === 'xlsx' || format === 'excel') {
-        const xlsxBuffer = await generateExcelReport(run, lawBaselines, provenance);
-        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, 'format=XLSX');
+        const xlsxBuffer = await generateExcelReport(targetRun, lawBaselines, provenance);
+        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, `format=XLSX, framework=${fwId ?? 'all'}`);
         res.setHeader(
           'Content-Type',
           'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -1249,8 +1491,8 @@ export function createApiRouter(
       }
 
       if (format === 'csv') {
-        const csv = generateCsvReport(run);
-        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, 'format=CSV');
+        const csv = generateCsvReport(targetRun);
+        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, `format=CSV, framework=${fwId ?? 'all'}`);
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="${baseName}.csv"`);
         res.send(csv);
@@ -1258,8 +1500,8 @@ export function createApiRouter(
       }
 
       if (format === 'md' || format === 'markdown') {
-        const md = generateMarkdownReport(run, lawBaselines, provenance);
-        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, 'format=MARKDOWN');
+        const md = generateMarkdownReport(targetRun, lawBaselines, provenance);
+        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, `format=MARKDOWN, framework=${fwId ?? 'all'}`);
         res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="${baseName}.md"`);
         res.send(md);
@@ -1267,8 +1509,8 @@ export function createApiRouter(
       }
 
       if (format === 'json') {
-        const json = generateJsonReport(run, lawBaselines, provenance);
-        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, 'format=JSON');
+        const json = generateJsonReport(targetRun, lawBaselines, provenance);
+        store.addAuditLog(actorName(req), 'REPORT_EXPORTED', run.id, `format=JSON, framework=${fwId ?? 'all'}`);
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="${baseName}.json"`);
         res.send(json);
@@ -1281,21 +1523,50 @@ export function createApiRouter(
     }
   });
 
-  // 9-0. Claude API(LLM) 설정. API 키는 서버 환경변수/.env 로만 받고 이 API로는 읽거나 쓰지 않는다.
+  // 9-0. Claude API(LLM) 설정. API 키는 AES-256-GCM(APENC1)으로 암호화 저장하며 GET 응답에는 마스킹만 반환한다.
   router.get('/settings/llm', authorize(...ALL_ROLES), (req, res) => {
-    res.json({ ...getRuntimeLlmSettings(), apiKeyConfigured: apiKeyPresent(), usage: getLlmUsage(store) });
+    const keyStatus = getLlmApiKeyStatus(store);
+    const isAdmin = req.actor?.role === 'SYSTEM_ADMIN';
+    res.json({
+      ...getRuntimeLlmSettings(),
+      apiKeyConfigured: keyStatus.configured,
+      apiKeySource: keyStatus.source,
+      apiKeyMasked: isAdmin ? keyStatus.masked : '',
+      usage: getLlmUsage(store),
+    });
   });
 
   router.put('/settings/llm', authorize('SYSTEM_ADMIN'), (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
     const before = getRuntimeLlmSettings();
-    const saved = saveLlmSettings(store, (req.body ?? {}) as Record<string, unknown>);
+    const saved = saveLlmSettings(store, body);
+    let keyNote = '';
+    if (body.clearApiKey === true) {
+      clearLlmApiKey(store);
+      keyNote = ' apiKey=CLEARED';
+    } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
+      const rawKey = body.apiKey.trim();
+      if (rawKey.length < 10 || rawKey.length > 512) {
+        res.status(400).json({ message: '유효하지 않은 Claude API 키 길이입니다.' });
+        return;
+      }
+      saveLlmApiKey(store, rawKey);
+      keyNote = ' apiKey=UPDATED_ENCRYPTED';
+    }
     store.addAuditLog(
       actorName(req),
       'LLM_SETTINGS_CHANGED',
       'llm',
-      `enabled=${saved.enabled} model=${saved.model} effort=${saved.effort} allowCompanyData=${before.allowCompanyData}->${saved.allowCompanyData}`,
+      `enabled=${saved.enabled} model=${saved.model} effort=${saved.effort} allowCompanyData=${before.allowCompanyData}->${saved.allowCompanyData}${keyNote}`,
     );
-    res.json({ ...saved, apiKeyConfigured: apiKeyPresent() });
+    const keyStatus = getLlmApiKeyStatus(store);
+    res.json({
+      ...saved,
+      apiKeyConfigured: keyStatus.configured,
+      apiKeySource: keyStatus.source,
+      apiKeyMasked: keyStatus.masked,
+      usage: getLlmUsage(store),
+    });
   });
 
   // 9-0-1. 법령 조문 × 회사 설정 현황 대조 분석(AI 보조): 조문별 부합 여부와 체크포인트
@@ -1623,7 +1894,42 @@ export function createApiRouter(
 
   // 데이터 인벤토리: 운영 시스템 목록과 연동(수집기) 추천. 인벤토리는 이 서버 안에서만 쓰이며 외부로 전송하지 않는다.
   router.get('/inventory', authorize(...ALL_ROLES), (req, res) => {
-    res.json({ systems: store.listInventory(), types: SYSTEM_TYPES, environments: ENVIRONMENTS });
+    const allSystems = store.listInventory();
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const tagFilter = typeof req.query.tag === 'string' ? req.query.tag.trim() : '';
+    const includeEffective = req.query.include === 'effective' || Boolean(tagFilter);
+
+    const defs = includeEffective ? store.listTagDefinitions(false) : [];
+    const allTags = includeEffective ? store.listAssetTags() : [];
+    const allScopes = includeEffective ? store.listAssetScopeDecisions() : [];
+    const effectiveMap = new Map<string, ReturnType<typeof computeEffectiveAssetMetadata>>();
+    if (includeEffective) {
+      for (const s of allSystems) {
+        effectiveMap.set(s.id, computeEffectiveAssetMetadata(s.id, allSystems, defs, allTags, allScopes));
+      }
+    }
+
+    const filtered = allSystems.filter((s) => {
+      if (statusFilter && s.managementStatus !== statusFilter) return false;
+      if (tagFilter) {
+        const eff = effectiveMap.get(s.id)!;
+        const exprs = tagFilter.split(',').map((x) => x.trim()).filter(Boolean);
+        if (!exprs.every((expr) => matchesTagFilter(eff, expr))) return false;
+      }
+      return true;
+    });
+
+    const effective: Record<string, ReturnType<typeof computeEffectiveAssetMetadata>> | undefined = includeEffective
+      ? Object.fromEntries(filtered.map((s) => [s.id, effectiveMap.get(s.id)!]))
+      : undefined;
+
+    res.json({
+      systems: filtered,
+      types: SYSTEM_TYPES,
+      environments: ENVIRONMENTS,
+      managementStatuses: MANAGEMENT_STATUSES,
+      ...(effective ? { effective } : {}),
+    });
   });
 
   router.get('/inventory/recommendations', authorize(...ALL_ROLES), (req, res) => {
@@ -1636,13 +1942,25 @@ export function createApiRouter(
       res.status(400).json({ message: parsed.message });
       return;
     }
+    if (parsed.value.parentId) {
+      const existingSystems = store.listInventory();
+      if (!existingSystems.some((s) => s.id === parsed.value.parentId)) {
+        res.status(400).json({ message: '지정한 상위 시스템(parentId)을 찾을 수 없습니다.' });
+        return;
+      }
+      if (id && detectParentCycle(id, parsed.value.parentId, existingSystems)) {
+        res.status(400).json({ message: '상위 시스템(parentId)에 순환 참조가 발생합니다.' });
+        return;
+      }
+    }
     try {
       const saved = store.saveInventorySystem(parsed.value, id);
       if (!saved) {
         res.status(404).json({ message: '시스템을 찾을 수 없습니다.' });
         return;
       }
-      store.addAuditLog(actorName(req), id ? 'INVENTORY_UPDATED' : 'INVENTORY_ADDED', saved.id, `${saved.name} (${saved.type}, ${saved.environment})`);
+      store.addAuditLog(actorName(req), id ? 'INVENTORY_UPDATED' : 'INVENTORY_ADDED', saved.id, `${saved.name} (${saved.type}, ${saved.environment}, ${saved.managementStatus})`);
+      agentManager?.refreshAggregation(actorName(req)); // canonicalKey·상위 자산 변경에 따른 매핑·스코프 상속 반영
       res.status(id ? 200 : 201).json(saved);
     } catch {
       res.status(409).json({ message: '같은 이름의 시스템이 이미 있습니다.' });
@@ -1658,7 +1976,354 @@ export function createApiRouter(
       return;
     }
     store.addAuditLog(actorName(req), 'INVENTORY_DELETED', id, before.name);
+    agentManager?.refreshAggregation(actorName(req)); // 매핑·상속 변경 반영
     res.json({ deleted: id });
+  });
+
+  // 15-b. 구조화 태그 · 커스텀 필드 사전
+  router.get('/tag-definitions', authorize(...ALL_ROLES), (req, res) => {
+    const onlyEnabled = req.query.enabled === 'true';
+    res.json({
+      definitions: store.listTagDefinitions(onlyEnabled),
+      valueTypes: TAG_VALUE_TYPES,
+      authorities: TAG_AUTHORITIES,
+      scopeValues: SCOPE_VALUES,
+    });
+  });
+
+  router.post('/tag-definitions', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const parsed = validateTagDefinitionInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    if (store.getTagDefinition(parsed.value.key)) {
+      res.status(409).json({ message: `이미 존재하는 태그 키입니다: ${parsed.value.key}` });
+      return;
+    }
+    const created = store.upsertTagDefinition(parsed.value);
+    store.addAuditLog(actorName(req), 'TAG_DEF_CREATED', created.key, `${created.label} (${created.valueType})`);
+    res.status(201).json(created);
+  });
+
+  router.put('/tag-definitions/:key', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const key = String(req.params.key).trim().toLowerCase();
+    const existing = store.getTagDefinition(key);
+    if (!existing) {
+      res.status(404).json({ message: '태그 정의를 찾을 수 없습니다.' });
+      return;
+    }
+    const parsed = validateTagDefinitionInput(req.body, existing);
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    const updated = store.upsertTagDefinition(parsed.value);
+    store.addAuditLog(actorName(req), 'TAG_DEF_UPDATED', updated.key, `${updated.label} (enabled=${updated.enabled})`);
+    res.json(updated);
+  });
+
+  router.delete('/tag-definitions/:key', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const key = String(req.params.key).trim().toLowerCase();
+    const existing = store.getTagDefinition(key);
+    if (!existing) {
+      res.status(404).json({ message: '태그 정의를 찾을 수 없습니다.' });
+      return;
+    }
+    if (existing.category !== 'CUSTOM') {
+      res.status(400).json({ message: '기본 내장 태그는 삭제할 수 없습니다.' });
+      return;
+    }
+    store.deleteTagDefinition(key);
+    store.addAuditLog(actorName(req), 'TAG_DEF_DELETED', key, existing.label);
+    res.json({ deleted: key });
+  });
+
+  // 15-c. 자산 유효 메타데이터(상속·우선순위·Drift) / 태그 / 프레임워크 스코프
+  router.get('/inventory/:id/effective', authorize(...ALL_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const systems = store.listInventory();
+    const asset = systems.find((s) => s.id === id);
+    if (!asset) {
+      res.status(404).json({ message: '시스템을 찾을 수 없습니다.' });
+      return;
+    }
+    const defs = store.listTagDefinitions(false);
+    const allTags = store.listAssetTags();
+    const allScopes = store.listAssetScopeDecisions();
+    const effective = computeEffectiveAssetMetadata(id, systems, defs, allTags, allScopes);
+    const ownTags = allTags.filter((t) => t.assetId === id);
+    const ownScopes = allScopes.filter((s) => s.assetId === id);
+    res.json({ asset, effective, ownTags, ownScopes });
+  });
+
+  router.put('/inventory/:id/tags', authorize(...WRITE_POSTURE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const systems = store.listInventory();
+    const asset = systems.find((s) => s.id === id);
+    if (!asset) {
+      res.status(404).json({ message: '시스템을 찾을 수 없습니다.' });
+      return;
+    }
+    const rawTags = (req.body as { tags?: Record<string, unknown> } | undefined)?.tags;
+    if (!rawTags || typeof rawTags !== 'object' || Array.isArray(rawTags)) {
+      res.status(400).json({ message: 'tags 객체({ key: value })가 필요합니다.' });
+      return;
+    }
+    const defs = store.listTagDefinitions(false);
+    const defByKey = new Map(defs.map((d) => [d.key, d]));
+    const validated: Array<{ key: string; value: TagValue }> = [];
+    for (const [k, rawVal] of Object.entries(rawTags)) {
+      if (rawVal === null || rawVal === undefined || rawVal === '' || (Array.isArray(rawVal) && rawVal.length === 0)) {
+        continue;
+      }
+      const def = defByKey.get(k);
+      if (!def) {
+        res.status(400).json({ message: `사전에 등록되지 않은 태그 키입니다: ${k}. 먼저 커스텀 필드를 추가하세요.` });
+        return;
+      }
+      const check = validateTagValue(def, rawVal, asset.type);
+      if (!check.ok) {
+        res.status(400).json({ message: check.message });
+        return;
+      }
+      validated.push({ key: def.key, value: check.value });
+    }
+    store.replaceManagedAssetTags(id, validated, actorName(req));
+    store.addAuditLog(actorName(req), 'ASSET_TAGS_UPDATED', id, `${asset.name}: ${validated.map((v) => v.key).join(', ') || '(비어 있음)'}`);
+    const effective = computeEffectiveAssetMetadata(id, systems, defs, store.listAssetTags(), store.listAssetScopeDecisions());
+    res.json({ effective });
+  });
+
+  router.put('/inventory/:id/scopes/:frameworkId', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const frameworkId = String(req.params.frameworkId).trim();
+    if (!frameworkId || frameworkId.length > 64) {
+      res.status(400).json({ message: '유효한 frameworkId가 필요합니다.' });
+      return;
+    }
+    const asset = store.listInventory().find((s) => s.id === id);
+    if (!asset) {
+      res.status(404).json({ message: '시스템을 찾을 수 없습니다.' });
+      return;
+    }
+    const parsed = validateScopeDecisionInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    const saved = store.upsertAssetScopeDecision({
+      assetId: id,
+      frameworkId,
+      scope: parsed.value.scope,
+      rationale: parsed.value.rationale,
+      approvedBy: actorName(req),
+      reviewBy: parsed.value.reviewBy,
+    });
+    store.addAuditLog(actorName(req), 'ASSET_SCOPE_UPDATED', `${id}:${frameworkId}`, `${asset.name} -> ${saved.scope}`);
+    agentManager?.refreshAggregation(actorName(req)); // 스코프 변경을 에이전트 집계에 즉시 반영
+    res.json(saved);
+  });
+
+  router.delete('/inventory/:id/scopes/:frameworkId', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const frameworkId = String(req.params.frameworkId).trim();
+    const deleted = store.deleteAssetScopeDecision(id, frameworkId);
+    if (!deleted) {
+      res.status(404).json({ message: '스코프 결정을 찾을 수 없습니다.' });
+      return;
+    }
+    store.addAuditLog(actorName(req), 'ASSET_SCOPE_DELETED', `${id}:${frameworkId}`, '직접 설정 삭제(상위 상속으로 복귀)');
+    agentManager?.refreshAggregation(actorName(req));
+    res.json({ deleted: `${id}:${frameworkId}` });
+  });
+
+  // 15-d. 수집기 연결 설정 (민감 필드 AES-256-GCM 암호화 저장, 응답은 항상 마스킹)
+  router.get('/collector-configs/schemas', authorize(...COMPLIANCE_ROLES), (_req, res) => {
+    res.json({
+      schemas: COLLECTOR_PROVIDER_SCHEMAS,
+      encryptionMode: 'AES-256-GCM (APENC1)',
+      masterKeyConfigured: Boolean(process.env.EVIDENCE_ENCRYPTION_KEY?.trim()),
+    });
+  });
+
+  router.get('/collector-configs', authorize(...COMPLIANCE_ROLES), (_req, res) => {
+    const configs = store.listCollectorConfigs().map((c) => toPublicCollectorConfig(c, store.dataDir));
+    res.json({ configs, schemas: COLLECTOR_PROVIDER_SCHEMAS });
+  });
+
+  router.post('/collector-configs', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const prepared = prepareCollectorConfigSave(req.body, store.dataDir);
+    if (!prepared.ok) {
+      res.status(400).json({ message: prepared.message });
+      return;
+    }
+    try {
+      const saved = store.saveCollectorConfig(prepared.value);
+      if (!saved) {
+        res.status(500).json({ message: '수집기 설정 저장에 실패했습니다.' });
+        return;
+      }
+      store.addAuditLog(
+        actorName(req),
+        'COLLECTOR_CONFIG_CREATED',
+        saved.id,
+        `${saved.name} (${saved.provider}, secrets=[${prepared.changedSecretKeys.join(',')}])`,
+      );
+      res.status(201).json(toPublicCollectorConfig(saved, store.dataDir));
+    } catch {
+      res.status(409).json({ message: '같은 이름의 수집기 설정이 이미 있습니다.' });
+    }
+  });
+
+  router.put('/collector-configs/:id', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const existing = store.getCollectorConfig(id);
+    if (!existing) {
+      res.status(404).json({ message: '수집기 설정을 찾을 수 없습니다.' });
+      return;
+    }
+    const prepared = prepareCollectorConfigSave(req.body, store.dataDir, existing);
+    if (!prepared.ok) {
+      res.status(400).json({ message: prepared.message });
+      return;
+    }
+    try {
+      const saved = store.saveCollectorConfig(prepared.value, id);
+      if (!saved) {
+        res.status(404).json({ message: '수집기 설정을 찾을 수 없습니다.' });
+        return;
+      }
+      const detailParts = [`${saved.name} (${saved.provider}, enabled=${saved.enabled})`];
+      if (prepared.changedSecretKeys.length > 0) detailParts.push(`updatedSecrets=[${prepared.changedSecretKeys.join(',')}]`);
+      if (prepared.clearedSecretKeys.length > 0) detailParts.push(`clearedSecrets=[${prepared.clearedSecretKeys.join(',')}]`);
+      store.addAuditLog(actorName(req), 'COLLECTOR_CONFIG_UPDATED', saved.id, detailParts.join(', '));
+      res.json(toPublicCollectorConfig(saved, store.dataDir));
+    } catch {
+      res.status(409).json({ message: '같은 이름의 수집기 설정이 이미 있습니다.' });
+    }
+  });
+
+  router.delete('/collector-configs/:id', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const existing = store.getCollectorConfig(id);
+    if (!existing || !store.deleteCollectorConfig(id)) {
+      res.status(404).json({ message: '수집기 설정을 찾을 수 없습니다.' });
+      return;
+    }
+    store.addAuditLog(actorName(req), 'COLLECTOR_CONFIG_DELETED', id, `${existing.name} (${existing.provider})`);
+    res.json({ deleted: id });
+  });
+
+  // 15-e. 자료/증적 요청 및 정기 리마인더 (메일/Slack)
+  router.get('/data-requests', authorize(...ALL_ROLES), (req, res) => {
+    const status = typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : undefined;
+    res.json({
+      requests: store.listDataRequests(status),
+      categories: DATA_REQUEST_CATEGORIES,
+      channels: DATA_REQUEST_CHANNELS,
+      statuses: DATA_REQUEST_STATUSES,
+    });
+  });
+
+  router.post('/data-requests', authorize(...COMPLIANCE_ROLES), async (req, res) => {
+    const parsed = validateDataRequestInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    const created = store.createDataRequest(parsed.value, actorName(req));
+    store.addAuditLog(
+      actorName(req),
+      'DATA_REQUEST_CREATED',
+      created.id,
+      `title=${created.title}, to=${created.recipientName}, channel=${created.channel}, due=${created.dueDate}, every=${created.reminderIntervalHours}h`,
+    );
+    const sendNow = (req.body as { sendInitialNotification?: boolean } | undefined)?.sendInitialNotification !== false;
+    let delivery = null;
+    if (sendNow) {
+      delivery = await sendDataRequestReminder(store, created, 'INITIAL', { notifier });
+    }
+    res.status(201).json({ request: store.getDataRequest(created.id) ?? created, delivery });
+  });
+
+  router.patch('/data-requests/:id', authorize(...WRITE_POSTURE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const status = typeof body.status === 'string' ? (body.status as DataRequestStatus) : undefined;
+    if (status && !DATA_REQUEST_STATUSES.includes(status)) {
+      res.status(400).json({ message: `상태는 ${DATA_REQUEST_STATUSES.join(', ')} 중 하나여야 합니다.` });
+      return;
+    }
+    if (status === 'APPROVED' && req.actor?.role === 'DOMAIN_OWNER') {
+      res.status(403).json({ message: '승인(APPROVED)은 관리자만 가능합니다.' });
+      return;
+    }
+    const reminderIntervalHours =
+      body.reminderIntervalHours !== undefined && Number.isFinite(Number(body.reminderIntervalHours))
+        ? Math.min(720, Math.max(0, Math.round(Number(body.reminderIntervalHours))))
+        : undefined;
+    const dueDate = typeof body.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate.trim()) ? body.dueDate.trim() : undefined;
+    const responseNote = typeof body.responseNote === 'string' ? body.responseNote.trim().slice(0, 1000) : undefined;
+
+    const updated = store.updateDataRequest(id, { status, responseNote, reminderIntervalHours, dueDate });
+    if (!updated) {
+      res.status(404).json({ message: '자료 요청을 찾을 수 없습니다.' });
+      return;
+    }
+    store.addAuditLog(actorName(req), 'DATA_REQUEST_UPDATED', id, `status=${updated.status}, every=${updated.reminderIntervalHours}h`);
+    res.json({ request: updated });
+  });
+
+  router.delete('/data-requests/:id', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const id = String(req.params.id);
+    const cur = store.getDataRequest(id);
+    if (!cur || !store.deleteDataRequest(id)) {
+      res.status(404).json({ message: '자료 요청을 찾을 수 없습니다.' });
+      return;
+    }
+    store.addAuditLog(actorName(req), 'DATA_REQUEST_DELETED', id, cur.title);
+    res.json({ deleted: id });
+  });
+
+  router.post('/data-requests/remind-due', authorize(...COMPLIANCE_ROLES), async (_req, res) => {
+    const results = await processDueDataRequestReminders(store, { notifier });
+    res.json({ processed: results.length, results });
+  });
+
+  router.post('/data-requests/:id/remind', authorize(...COMPLIANCE_ROLES), async (req, res) => {
+    const id = String(req.params.id);
+    const cur = store.getDataRequest(id);
+    if (!cur) {
+      res.status(404).json({ message: '자료 요청을 찾을 수 없습니다.' });
+      return;
+    }
+    const delivery = await sendDataRequestReminder(store, cur, 'REMINDER', { notifier });
+    res.json({ request: store.getDataRequest(id) ?? cur, delivery });
+  });
+
+  // 15-f. SMTP 이메일 설정 (비밀번호 AES-256-GCM 암호화 저장)
+  router.get('/settings/email', authorize(...ALL_ROLES), (req, res) => {
+    const isAdmin = req.actor?.role === 'SYSTEM_ADMIN' || req.actor?.role === 'COMPLIANCE_ADMIN';
+    res.json(toPublicEmailSettings(loadEmailSettings(store), isAdmin));
+  });
+
+  router.put('/settings/email', authorize('SYSTEM_ADMIN'), (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const saved = saveEmailSettings(store, body);
+    const pwNote = body.clearPassword === true ? ' password=CLEARED' : typeof body.password === 'string' && body.password.trim() ? ' password=UPDATED' : '';
+    store.addAuditLog(actorName(req), 'EMAIL_SETTINGS_UPDATED', 'smtp', `enabled=${saved.enabled} host=${saved.host || '-'}:${saved.port}${pwNote}`);
+    res.json(toPublicEmailSettings(saved, true));
+  });
+
+  router.post('/settings/email/test', authorize(...COMPLIANCE_ROLES), async (req, res) => {
+    const to = typeof (req.body as { to?: string } | undefined)?.to === 'string' ? (req.body as { to: string }).to.trim() : '';
+    const result = await sendEmailMessage(store, {
+      to,
+      subject: '[AuditPulse] SMTP 이메일 발송 테스트',
+      text: 'AuditPulse 자료 요청 및 정기 리마인더 이메일 설정 테스트입니다.',
+    });
+    res.status(result.status === 'FAILED' ? 400 : 200).json(result);
   });
 
   // 16. 감사 로그 조회
@@ -1690,16 +2355,128 @@ export function createApiRouter(
   // 16-1. 분산 에이전트 현황, 보수적 집계 결과, 최근 Protobuf 수신 로그 조회
   router.get('/agents', authorize(...ALL_ROLES), (req, res) => {
     agentManager?.markStaleAgentsOffline();
-    const agents = store.listAgents().map(({ sessionToken: _hidden, ...safe }) => safe);
-    const aggregatedFacts = agentManager ? agentManager.getAggregatedFacts() : [];
+    const q = req.query;
+    const num = (v: unknown, def: number, min: number, max: number): number | null => {
+      if (v === undefined) return def;
+      const n = Number(v);
+      return Number.isInteger(n) && n >= min && n <= max ? n : null;
+    };
+    const topN = num(q.topN, DEFAULT_TOP_N, 1, MAX_TOP_N);
+    const agentLimit = num(q.agentLimit, DEFAULT_AGENT_LIMIT, 1, MAX_AGENT_LIMIT);
+    if (topN === null || agentLimit === null) {
+      res.status(400).json({ message: `topN은 1~${MAX_TOP_N}, agentLimit은 1~${MAX_AGENT_LIMIT} 사이 정수여야 합니다.` });
+      return;
+    }
+    const health = typeof q.health === 'string' && q.health ? q.health : undefined;
+    if (health && !['online', 'degraded', 'offline'].includes(health)) {
+      res.status(400).json({ message: 'health는 online, degraded, offline 중 하나여야 합니다.' });
+      return;
+    }
+    const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    const all = store.listAgents();
+    const matched = sortAgentsAbnormalFirst(
+      filterAgents(all, { q: str(q.q), health: health as HealthFilter | undefined, type: str(q.type), zone: str(q.zone), label: str(q.label) }),
+    );
+    const agents = matched.slice(0, agentLimit).map(({ sessionToken: _hidden, ...safe }) => safe);
+    const aggregatedFacts = agentManager
+      ? agentManager.getAggregatedFacts(str(q.frameworkId), topN)
+      : [];
+    const scopeSummary = agentManager ? agentManager.getScopeSummary() : null;
     const recentReports = store.listAgentReports(30);
     res.json({
       grpcPort: agentManager?.boundPort ?? Number(process.env.GRPC_PORT ?? 50051),
       protoPackage: 'auditpulse.agent.v1.AgentManager',
       agents,
+      agentsMatched: matched.length,
+      agentSummary: summarizeAgentFleet(all),
       aggregatedFacts,
+      scopeSummary,
       recentReports,
     });
+  });
+
+  // 16-1a. 그룹 등록 토큰: 에이전트 일괄 등록 시 라벨(env·team 등)을 서버가 자동 부여한다. 토큰 원문은 발급 응답에서만 보인다.
+  router.get('/agents/enrollment-tokens', authorize('SYSTEM_ADMIN', 'COMPLIANCE_ADMIN'), (_req, res) => {
+    res.json({ tokens: store.listEnrollmentTokens() });
+  });
+
+  router.post('/agents/enrollment-tokens', authorize('SYSTEM_ADMIN'), (req, res) => {
+    const parsed = validateEnrollmentTokenInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    const token = generateGroupToken();
+    const record = store.createEnrollmentToken({
+      id: `etk-${crypto.randomBytes(4).toString('hex')}`,
+      name: parsed.value.name,
+      tokenSha256: hashToken(token),
+      labels: parsed.value.labels,
+      createdBy: actorName(req),
+      expiresAt: parsed.value.expiresAt,
+    });
+    store.addAuditLog(
+      actorName(req),
+      'ENROLLMENT_TOKEN_CREATED',
+      record.id,
+      `${record.name} labels=${Object.keys(record.labels).join(',') || '-'} expires=${record.expiresAt ?? '없음'}`,
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({ token, record, notice: '토큰 원문은 지금만 표시됩니다. 안전한 곳에 보관하세요.' });
+  });
+
+  router.delete('/agents/enrollment-tokens/:id', authorize('SYSTEM_ADMIN'), (req, res) => {
+    const id = String(req.params.id);
+    if (!store.revokeEnrollmentToken(id)) {
+      res.status(404).json({ message: '폐기할 수 있는 토큰을 찾을 수 없습니다(없거나 이미 폐기됨).' });
+      return;
+    }
+    store.addAuditLog(actorName(req), 'ENROLLMENT_TOKEN_REVOKED', id, '이후 신규 등록 차단(이미 등록된 에이전트의 세션은 유지)');
+    res.json({ revoked: id });
+  });
+
+  // 16-1b. 태그 그룹별 집계 (그룹 개요 / 팩트별 그룹 상세, 최악 대상 Top N)
+  router.get('/agents/groups', authorize(...ALL_ROLES), (req, res) => {
+    if (!agentManager) {
+      res.status(503).json({ message: '에이전트 매니저가 활성화되어 있지 않습니다.' });
+      return;
+    }
+    let groupBy: string[] | undefined;
+    if (typeof req.query.groupBy === 'string' && req.query.groupBy.trim()) {
+      const parsed = validateGroupBy(req.query.groupBy.split(',').map((k) => k.trim()), store.listTagDefinitions(true));
+      if (!parsed.ok) {
+        res.status(400).json({ message: parsed.message });
+        return;
+      }
+      groupBy = parsed.value;
+    }
+    const topNRaw = req.query.topN === undefined ? DEFAULT_TOP_N : Number(req.query.topN);
+    if (!Number.isInteger(topNRaw) || topNRaw < 1 || topNRaw > MAX_TOP_N) {
+      res.status(400).json({ message: `topN은 1~${MAX_TOP_N} 사이 정수여야 합니다.` });
+      return;
+    }
+    const factKey = typeof req.query.factKey === 'string' && req.query.factKey.trim() ? req.query.factKey.trim() : undefined;
+    const frameworkId = typeof req.query.frameworkId === 'string' && req.query.frameworkId.trim() ? req.query.frameworkId.trim() : undefined;
+    res.json(agentManager.getGroupView({ groupBy, frameworkId, factKey, topN: topNRaw }));
+  });
+
+  router.get('/groups/config', authorize(...ALL_ROLES), (_req, res) => {
+    res.json({
+      groupBy: agentManager ? agentManager.getGroupBy() : DEFAULT_GROUP_BY,
+      maxKeys: MAX_GROUP_BY_KEYS,
+      availableKeys: store.listTagDefinitions(true).map((d) => ({ key: d.key, label: d.label })),
+    });
+  });
+
+  router.put('/groups/config', authorize(...COMPLIANCE_ROLES), (req, res) => {
+    const parsed = validateGroupBy((req.body ?? {}).groupBy, store.listTagDefinitions(true));
+    if (!parsed.ok) {
+      res.status(400).json({ message: parsed.message });
+      return;
+    }
+    agentManager?.setGroupBy(parsed.value);
+    store.addAuditLog(actorName(req), 'GROUP_BY_UPDATED', 'group_by', parsed.value.join(','));
+    res.json({ groupBy: parsed.value });
   });
 
   // 16-2. 특정 에이전트에 원격 즉시 수집 명령(COLLECT_NOW) 하달

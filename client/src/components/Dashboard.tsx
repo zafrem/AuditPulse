@@ -10,27 +10,35 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  Lock,
   Play,
   ShieldAlert,
+  Sparkles,
   TrendingUp,
   X,
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  DailyMetricSnapshot,
   EvaluationHistoryItem,
   EvaluationRun,
   FrameworkControlStatus,
   FrameworkEvaluationView,
   FrameworkPackOverview,
+  LlmSettings,
+  ReportAnalysisCommentary,
   RuleEvaluationItem,
   SchedulerStatus,
   UnifiedStrictestBaseline,
+  WeeklyDeltaSummary,
 } from '../types';
 
 interface DashboardProps {
   evaluation: EvaluationRun | null;
   history: EvaluationHistoryItem[];
+  weeklyDelta?: WeeklyDeltaSummary | null;
+  dailyHistory?: DailyMetricSnapshot[];
   scheduler: SchedulerStatus | null;
   frameworks?: FrameworkPackOverview[];
   loaded?: boolean;
@@ -60,12 +68,12 @@ const ComplianceGauge: React.FC<{ rate: number }> = ({ rate }) => {
   const r = 70;
   const circ = 2 * Math.PI * r;
   const offset = circ - (Math.max(0, Math.min(100, rate)) / 100) * circ;
-  const strokeColor = rate >= 85 ? '#10b981' : rate >= 65 ? '#f59e0b' : '#ef4444';
+  const strokeColor = rate >= 85 ? '#059669' : rate >= 65 ? '#d97706' : '#dc2626';
 
   return (
     <div className="gauge-ring-wrap">
       <svg width="176" height="176" viewBox="0 0 176 176">
-        <circle cx="88" cy="88" r={r} fill="none" stroke="#e2e8f0" strokeWidth="14" />
+        <circle cx="88" cy="88" r={r} fill="none" stroke="#e5e5e5" strokeWidth="14" />
         <circle
           cx="88"
           cy="88"
@@ -90,12 +98,14 @@ const ComplianceGauge: React.FC<{ rate: number }> = ({ rate }) => {
   );
 };
 
-const TrendSparkline: React.FC<{ history: EvaluationHistoryItem[] }> = ({ history }) => {
-  const ordered = [...history].slice(0, 12).reverse();
-  if (ordered.length < 2) {
+const TrendSparkline: React.FC<{ rates: number[]; emptyText?: string }> = ({
+  rates,
+  emptyText = '평가가 2회 이상 누적되면 준수율 변화 추이 그래프가 표시됩니다.',
+}) => {
+  if (rates.length < 2) {
     return (
       <div className="text-xs text-muted" style={{ padding: '20px 0' }}>
-        평가가 2회 이상 누적되면 준수율 변화 추이 그래프가 표시됩니다.
+        {emptyText}
       </div>
     );
   }
@@ -104,10 +114,10 @@ const TrendSparkline: React.FC<{ history: EvaluationHistoryItem[] }> = ({ histor
   const h = 76;
   const padX = 12;
   const padY = 10;
-  const points = ordered.map((item, idx) => {
-    const x = padX + (idx / (ordered.length - 1)) * (w - padX * 2);
-    const y = h - padY - (item.complianceRate / 100) * (h - padY * 2);
-    return { x, y, rate: item.complianceRate };
+  const points = rates.map((rate, idx) => {
+    const x = padX + (idx / (rates.length - 1)) * (w - padX * 2);
+    const y = h - padY - (rate / 100) * (h - padY * 2);
+    return { x, y, rate };
   });
 
   const linePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
@@ -117,16 +127,16 @@ const TrendSparkline: React.FC<{ history: EvaluationHistoryItem[] }> = ({ histor
     <svg className="sparkline-svg" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
       <defs>
         <linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#2563eb" stopOpacity="0.28" />
-          <stop offset="100%" stopColor="#2563eb" stopOpacity="0.02" />
+          <stop offset="0%" stopColor="#111111" stopOpacity="0.22" />
+          <stop offset="100%" stopColor="#111111" stopOpacity="0.02" />
         </linearGradient>
       </defs>
       <line x1={padX} y1={h * 0.25} x2={w - padX} y2={h * 0.25} stroke="#e2e8f0" strokeDasharray="3 3" />
       <line x1={padX} y1={h * 0.65} x2={w - padX} y2={h * 0.65} stroke="#e2e8f0" strokeDasharray="3 3" />
       <path d={areaPath} fill="url(#trendGrad)" />
-      <path d={linePath} fill="none" stroke="#2563eb" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+      <path d={linePath} fill="none" stroke="#111111" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
       {points.map((p, i) => (
-        <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#ffffff" stroke="#2563eb" strokeWidth="2" />
+        <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#ffffff" stroke="#111111" strokeWidth="2" />
       ))}
     </svg>
   );
@@ -135,6 +145,8 @@ const TrendSparkline: React.FC<{ history: EvaluationHistoryItem[] }> = ({ histor
 export const Dashboard: React.FC<DashboardProps> = ({
   evaluation,
   history,
+  weeklyDelta = null,
+  dailyHistory = [],
   scheduler,
   frameworks = [],
   loaded = false,
@@ -149,6 +161,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [selectedItem, setSelectedItem] = useState<RuleEvaluationItem | null>(null);
   const [busy, setBusy] = useState(false);
   const [opsDays, setOpsDays] = useState<number>(30);
+  const [trendMode, setTrendMode] = useState<'daily' | 'runs'>('daily');
+  const [reportFrameworkId, setReportFrameworkId] = useState<string>('all');
+
+  // PDF 상단 종합 분석 코멘트 모달 상태
+  const [showAnalysisModal, setShowAnalysisModal] = useState(false);
+  const [analysisMeta, setAnalysisMeta] = useState<ReportAnalysisCommentary | null>(null);
+  const [analysisSummary, setAnalysisSummary] = useState('');
+  const [analysisRisksText, setAnalysisRisksText] = useState('');
+  const [analysisRecsText, setAnalysisRecsText] = useState('');
+  const [analysisBusy, setAnalysisBusy] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [analysisNotice, setAnalysisNotice] = useState<string | null>(null);
+  const [llmSettings, setLlmSettings] = useState<LlmSettings | null>(null);
+  const [apiKeyInput, setApiKeyInput] = useState('');
 
   // 멀티 프레임워크 상세 드릴다운 상태
   const [selectedFrameworkId, setSelectedFrameworkId] = useState<string | null>(null);
@@ -278,6 +304,36 @@ export const Dashboard: React.FC<DashboardProps> = ({
   }
 
   const { summary } = evaluation;
+  const periodLabel = weeklyDelta?.hasBaseline
+    ? weeklyDelta.isFullWindow
+      ? '7일 전 대비'
+      : `${weeklyDelta.actualDaysDiff}일 전 대비`
+    : '7일 전 대비';
+
+  const renderDeltaBadge = (
+    value: number | null | undefined,
+    unit: string,
+    invertGood = false,
+    prefix?: string,
+  ) => {
+    if (value === null || value === undefined) return null;
+    const isZero = value === 0;
+    const isGood = invertGood ? value < 0 : value > 0;
+    const cls = isZero ? 'badge-na' : isGood ? 'badge-pass' : 'badge-fail';
+    const arrow = isZero ? '–' : value > 0 ? '▲' : '▼';
+    const formatted = isZero ? `변동 없음` : `${arrow} ${value > 0 ? `+${value}` : `${value}`}${unit}`;
+    return (
+      <span className={`delta-chip tabular ${cls}`}>
+        {prefix ? `${prefix} ` : ''}
+        {formatted}
+      </span>
+    );
+  };
+
+  const sparkRates =
+    trendMode === 'daily'
+      ? dailyHistory.slice(-14).map((d) => d.complianceRate)
+      : [...history].slice(0, 12).reverse().map((h) => h.complianceRate);
 
   return (
     <div className="stack-lg">
@@ -319,59 +375,128 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
         </div>
 
-        <div className="report-bar">
-          <span className="report-label">리포트 추출:</span>
-          <button type="button" className="btn btn-sm btn-report" onClick={() => void api.downloadReport(evaluation.id, 'pdf')}>
-            <FileText size={14} /> PDF
-          </button>
-          <button type="button" className="btn btn-sm btn-report" onClick={() => void api.downloadReport(evaluation.id, 'xlsx')}>
-            <FileSpreadsheet size={14} /> Excel
-          </button>
-          <button type="button" className="btn btn-sm btn-outline" onClick={() => void api.downloadReport(evaluation.id, 'csv')}>
-            <Download size={14} /> CSV
-          </button>
-          <button type="button" className="btn btn-sm btn-outline" onClick={() => void api.downloadReport(evaluation.id, 'md')}>
-            <Download size={14} /> MD
-          </button>
-          <button type="button" className="btn btn-sm btn-outline" onClick={() => void api.downloadReport(evaluation.id, 'json')}>
-            <Download size={14} /> JSON
-          </button>
-          <span className="report-label" style={{ marginLeft: 4 }}>
-            심사 제출:
-          </span>
-          <button type="button" className="btn btn-sm btn-report" onClick={() => void api.downloadCertification('xlsx')}>
-            <FileSpreadsheet size={14} /> 인증패키지 (Excel)
-          </button>
-          <button type="button" className="btn btn-sm btn-outline" onClick={() => void api.downloadCertification('md')}>
-            <Download size={14} /> MD
-          </button>
-          <span className="report-label" style={{ marginLeft: 4 }}>
-            상시 점검:
-          </span>
-          <select
-            className="select-sm"
-            aria-label="상시 점검 리포트 기간"
-            value={opsDays}
-            onChange={(e) => setOpsDays(Number(e.target.value))}
-          >
-            <option value={7}>최근 7일</option>
-            <option value={30}>최근 30일</option>
-            <option value={90}>최근 90일</option>
-          </select>
-          <button
-            type="button"
-            className="btn btn-sm btn-report"
-            onClick={() => void api.downloadContinuousReport(opsDays, 'xlsx')}
-          >
-            <FileSpreadsheet size={14} /> 운영리포트 (Excel)
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-outline"
-            onClick={() => void api.downloadContinuousReport(opsDays, 'md')}
-          >
-            <Download size={14} /> MD
-          </button>
+        <div className="report-groups">
+          <div className="report-group">
+            <span className="report-label">리포트 추출</span>
+            <div className="report-bar">
+              <select
+                className="select-sm"
+                aria-label="리포트 추출 대상 인증"
+                value={reportFrameworkId}
+                onChange={(e) => setReportFrameworkId(e.target.value)}
+              >
+                <option value="all">전체 (종합)</option>
+                {frameworks.map((fw) => (
+                  <option key={fw.id} value={fw.id}>
+                    {fw.shortName}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-sm btn-report"
+                onClick={() => void api.downloadReport(evaluation.id, 'pdf', reportFrameworkId)}
+              >
+                <FileText size={14} /> PDF
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                onClick={async () => {
+                  setShowAnalysisModal(true);
+                  setAnalysisError(null);
+                  setAnalysisNotice(null);
+                  try {
+                    const [aRes, llmRes] = await Promise.all([
+                      api.getReportAnalysis(evaluation.id, reportFrameworkId),
+                      api.getLlmSettings(),
+                    ]);
+                    setLlmSettings(llmRes);
+                    setAnalysisMeta(aRes.analysis);
+                    setAnalysisSummary(aRes.analysis?.summary ?? '');
+                    setAnalysisRisksText((aRes.analysis?.keyRisks ?? []).join('\n'));
+                    setAnalysisRecsText((aRes.analysis?.recommendations ?? []).join('\n'));
+                  } catch (e) {
+                    setAnalysisError((e as Error).message);
+                  }
+                }}
+              >
+                <Sparkles size={14} /> PDF 분석 코멘트
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-report"
+                onClick={() => void api.downloadReport(evaluation.id, 'xlsx', reportFrameworkId)}
+              >
+                <FileSpreadsheet size={14} /> Excel
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                onClick={() => void api.downloadReport(evaluation.id, 'csv', reportFrameworkId)}
+              >
+                <Download size={14} /> CSV
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                onClick={() => void api.downloadReport(evaluation.id, 'md', reportFrameworkId)}
+              >
+                <Download size={14} /> MD
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                onClick={() => void api.downloadReport(evaluation.id, 'json', reportFrameworkId)}
+              >
+                <Download size={14} /> JSON
+              </button>
+            </div>
+          </div>
+
+          <div className="report-group-row">
+            <div className="report-group">
+              <span className="report-label">심사 제출</span>
+              <div className="report-bar">
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void api.downloadCertification('xlsx')}>
+                  <FileSpreadsheet size={14} /> 인증패키지 (Excel)
+                </button>
+                <button type="button" className="btn btn-sm btn-outline" onClick={() => void api.downloadCertification('md')}>
+                  <Download size={14} /> MD
+                </button>
+              </div>
+            </div>
+
+            <div className="report-group">
+              <span className="report-label">상시 점검</span>
+              <div className="report-bar">
+                <select
+                  className="select-sm"
+                  aria-label="상시 점검 리포트 기간"
+                  value={opsDays}
+                  onChange={(e) => setOpsDays(Number(e.target.value))}
+                >
+                  <option value={7}>최근 7일</option>
+                  <option value={30}>최근 30일</option>
+                  <option value={90}>최근 90일</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-report"
+                  onClick={() => void api.downloadContinuousReport(opsDays, 'xlsx')}
+                >
+                  <FileSpreadsheet size={14} /> 운영리포트 (Excel)
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline"
+                  onClick={() => void api.downloadContinuousReport(opsDays, 'md')}
+                >
+                  <Download size={14} /> MD
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -427,10 +552,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     }
                   }}
                   style={{
-                    border: isSelected ? '2px solid #2563eb' : '1px solid #e2e8f0',
+                    border: isSelected ? '2px solid #111111' : '1px solid #e5e5e5',
                     borderRadius: 10,
                     padding: 14,
-                    background: isSelected ? '#eff6ff' : fw.isDefault ? '#f8fafc' : '#ffffff',
+                    background: isSelected ? '#f4f4f5' : fw.isDefault ? '#fafafa' : '#ffffff',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 8,
@@ -443,9 +568,29 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       <strong>{fw.shortName}</strong>{' '}
                       <span className="badge badge-na">{fw.jurisdiction}</span>
                     </div>
-                    <strong className="tabular" style={{ fontSize: 18, color: '#0f172a' }}>
-                      {s ? `${s.complianceRate}%` : '-'}
-                    </strong>
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2 }}>
+                      <strong
+                        className="tabular"
+                        style={{
+                          fontSize: 18,
+                          color: s ? (s.complianceRate >= 85 ? '#059669' : s.complianceRate >= 65 ? '#d97706' : '#dc2626') : '#111111',
+                        }}
+                      >
+                        {s ? `${s.complianceRate}%` : '-'}
+                      </strong>
+                      {(() => {
+                        const fd = fw.weeklyDelta?.delta ?? weeklyDelta?.frameworkDeltas?.[fw.id]?.delta;
+                        if (fd === undefined || fd === null) return null;
+                        const daysTxt = fw.weeklyDelta
+                          ? fw.weeklyDelta.isFullWindow
+                            ? '7일'
+                            : `${fw.weeklyDelta.actualDaysDiff}일`
+                          : weeklyDelta?.isFullWindow
+                            ? '7일'
+                            : `${weeklyDelta?.actualDaysDiff ?? 7}일`;
+                        return renderDeltaBadge(fd, '%p', false, daysTxt);
+                      })()}
+                    </div>
                   </div>
                   <div className="text-xs text-muted">{fw.name}</div>
                   {s && (
@@ -468,6 +613,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       }}
                     >
                       <Eye size={13} /> {isSelected ? '상세 닫기' : '상세 보기'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void api.downloadReport(evaluation.id, 'pdf', fw.id);
+                      }}
+                    >
+                      <FileText size={13} /> PDF
                     </button>
                     <button
                       type="button"
@@ -685,7 +840,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             className="progress-fill"
                             style={{
                               width: `${d.complianceRate}%`,
-                              background: d.complianceRate >= 85 ? '#10b981' : d.complianceRate >= 65 ? '#f59e0b' : '#ef4444',
+                              background: d.complianceRate >= 85 ? '#059669' : d.complianceRate >= 65 ? '#d97706' : '#dc2626',
                             }}
                           />
                         </div>
@@ -782,6 +937,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 직전 대비 {summary.deltaRate > 0 ? `+${summary.deltaRate}%p` : `${summary.deltaRate}%p`}
               </span>
             )}
+            {weeklyDelta?.hasBaseline ? (
+              renderDeltaBadge(weeklyDelta.complianceRateDelta, '%p', false, periodLabel)
+            ) : (
+              <span className="badge badge-na tabular">7일 이력 누적 중</span>
+            )}
             <span className="badge badge-na tabular">
               적용 {summary.applicableRules} / 전체 {summary.totalRules} (N/A {summary.naCount} · 판정불가{' '}
               {summary.unknownCount ?? 0})
@@ -802,7 +962,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </span>
               </div>
               <div className="kpi-value text-pass tabular">{summary.passCount}건</div>
-              <div className="kpi-sub">정형 기준 및 증적 유효</div>
+              <div className="kpi-sub" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span>정형 기준 및 증적 유효</span>
+                {weeklyDelta?.hasBaseline && renderDeltaBadge(weeklyDelta.passDelta, '건', false)}
+              </div>
             </div>
 
             <div className="card kpi-card kpi-fail">
@@ -813,8 +976,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </span>
               </div>
               <div className="kpi-value text-fail tabular">{summary.failCount + summary.partialCount}건</div>
-              <div className="kpi-sub tabular">
-                Critical {summary.criticalFailCount} · High {summary.highFailCount}
+              <div className="kpi-sub tabular" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span>
+                  Critical {summary.criticalFailCount} · High {summary.highFailCount}
+                </span>
+                {weeklyDelta?.hasBaseline && renderDeltaBadge(weeklyDelta.failDelta, '건', true)}
               </div>
             </div>
 
@@ -826,18 +992,56 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </span>
               </div>
               <div className="kpi-value text-warn tabular">{summary.warnCount}건</div>
-              <div className="kpi-sub">D-30 이내 갱신 필요</div>
+              <div className="kpi-sub" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span>D-30 이내 갱신 필요</span>
+                {weeklyDelta?.hasBaseline && renderDeltaBadge(weeklyDelta.warnDelta, '건', true)}
+              </div>
             </div>
           </div>
 
           <div className="card trend-card">
             <div className="trend-header">
               <span className="card-title" style={{ margin: 0, fontSize: 13.5 }}>
-                <TrendingUp size={15} className="text-pass" /> 최근 평가 회차별 준수율 추이 ({Math.min(history.length, 12)}회)
+                <TrendingUp size={15} className="text-pass" />{' '}
+                {trendMode === 'daily'
+                  ? `일별 준수율 추이 (최근 ${sparkRates.length}일)`
+                  : `최근 평가 회차별 준수율 추이 (${sparkRates.length}회)`}
               </span>
-              <span className="text-xs text-muted tabular">규칙셋 {evaluation.rulesetVersion}</span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  className={`btn btn-xs ${trendMode === 'daily' ? 'btn-primary' : 'btn-outline'}`}
+                  onClick={() => setTrendMode('daily')}
+                >
+                  일별
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-xs ${trendMode === 'runs' ? 'btn-primary' : 'btn-outline'}`}
+                  onClick={() => setTrendMode('runs')}
+                >
+                  회차별
+                </button>
+              </div>
             </div>
-            <TrendSparkline history={history} />
+            {weeklyDelta?.hasBaseline && (
+              <div className="btn-row" style={{ marginTop: 6, marginBottom: 4, gap: 6, flexWrap: 'wrap' }}>
+                <span className="text-xs text-muted">
+                  {periodLabel} ({weeklyDelta.baselineDate} → {weeklyDelta.currentDate}):
+                </span>
+                {renderDeltaBadge(weeklyDelta.complianceRateDelta, '%p', false, '준수율')}
+                {renderDeltaBadge(weeklyDelta.assetDelta, '개', false, '자산')}
+                {renderDeltaBadge(weeklyDelta.openActionDelta, '건', true, '미해결 과제')}
+              </div>
+            )}
+            <TrendSparkline
+              rates={sparkRates}
+              emptyText={
+                trendMode === 'daily'
+                  ? '일별 스냅샷이 2일 이상 누적되면 추이 그래프가 표시됩니다.'
+                  : '평가가 2회 이상 누적되면 준수율 변화 추이 그래프가 표시됩니다.'
+              }
+            />
           </div>
         </div>
       </div>
@@ -993,6 +1197,273 @@ export const Dashboard: React.FC<DashboardProps> = ({
       </div>
 
       {/* 항목 상세 드릴다운 */}
+      {showAnalysisModal && (
+        <div className="modal-backdrop" onClick={() => setShowAnalysisModal(false)}>
+          <div className="modal-card stack-md" style={{ maxWidth: 680, width: '100%' }} onClick={(e) => e.stopPropagation()}>
+            <h3 className="card-title" style={{ margin: 0 }}>
+              <Sparkles size={17} /> PDF 리포트 종합 분석 코멘트
+              {reportFrameworkId !== 'all' && (
+                <span className="badge badge-na" style={{ marginLeft: 8 }}>
+                  {frameworks.find((f) => f.id === reportFrameworkId)?.shortName ?? reportFrameworkId}
+                </span>
+              )}
+            </h3>
+            <p className="text-xs text-muted" style={{ margin: 0 }}>
+              작성된 내용은 PDF 리포트 <strong>최상단 (1. 종합 분석 코멘트)</strong>에 포함됩니다. 직접 작성할 때는 아래 AI 옵션을 켜지 않아도
+              됩니다.
+            </p>
+
+            {/* Claude API 키 암호화 설정 */}
+            {llmSettings && (
+              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--surface-subtle)' }} className="stack-sm">
+                <div className="text-xs" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <Lock size={12} />
+                  <strong>Claude API 키</strong>
+                  {llmSettings.apiKeySource === 'STORED_ENCRYPTED' ? (
+                    <span className="badge badge-pass">암호화 저장됨 {llmSettings.apiKeyMasked || ''}</span>
+                  ) : llmSettings.apiKeySource === 'ENV' ? (
+                    <span className="badge badge-na">환경변수 {llmSettings.apiKeyMasked || ''}</span>
+                  ) : (
+                    <span className="badge badge-warn">미설정</span>
+                  )}
+                  <span className="text-muted">(AES-256-GCM 저장)</span>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    className="input-text"
+                    style={{ flex: 1, minWidth: 200 }}
+                    value={apiKeyInput}
+                    onChange={(e) => setApiKeyInput(e.target.value)}
+                    placeholder="sk-ant-... 입력 후 암호화 저장"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={!apiKeyInput.trim() || analysisBusy}
+                    onClick={async () => {
+                      setAnalysisError(null);
+                      setAnalysisNotice(null);
+                      try {
+                        const updated = await api.saveLlmSettings({ apiKey: apiKeyInput.trim() });
+                        setLlmSettings(updated);
+                        setApiKeyInput('');
+                        setAnalysisNotice('Claude API 키를 AES-256-GCM으로 암호화해 저장했습니다.');
+                      } catch (e) {
+                        setAnalysisError((e as Error).message);
+                      }
+                    }}
+                  >
+                    키 암호화 저장
+                  </button>
+                  {llmSettings.apiKeySource === 'STORED_ENCRYPTED' && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-danger"
+                      disabled={analysisBusy}
+                      onClick={async () => {
+                        setAnalysisError(null);
+                        setAnalysisNotice(null);
+                        try {
+                          const updated = await api.saveLlmSettings({ clearApiKey: true });
+                          setLlmSettings(updated);
+                          setApiKeyInput('');
+                          setAnalysisNotice('저장된 Claude API 키를 삭제했습니다.');
+                        } catch (e) {
+                          setAnalysisError((e as Error).message);
+                        }
+                      }}
+                    >
+                      키 삭제
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }} className="text-xs">
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <input
+                      type="checkbox"
+                      checked={llmSettings.allowCompanyData}
+                      onChange={async (e) => {
+                        setAnalysisError(null);
+                        try {
+                          setLlmSettings(await api.saveLlmSettings({ allowCompanyData: e.target.checked }));
+                        } catch (err) {
+                          setAnalysisError((err as Error).message);
+                        }
+                      }}
+                    />
+                    익명화 판정 요약 전송 허용 (AI 자동 생성 시에만 필요 · 회사명/개인정보 미전송)
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    모델
+                    <select
+                      className="input-select"
+                      style={{ width: 200, padding: '3px 7px', fontSize: 12 }}
+                      value={
+                        ['claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-sonnet-4-6', 'claude-opus-4-6'].includes(llmSettings.model)
+                          ? llmSettings.model
+                          : '__custom__'
+                      }
+                      onChange={async (e) => {
+                        const val = e.target.value;
+                        if (val === '__custom__') return;
+                        try {
+                          setLlmSettings(await api.saveLlmSettings({ model: val }));
+                        } catch (err) {
+                          setAnalysisError((err as Error).message);
+                        }
+                      }}
+                    >
+                      <option value="claude-haiku-4-5">claude-haiku-4-5 (빠름/저렴)</option>
+                      <option value="claude-sonnet-4-5">claude-sonnet-4-5 (균형)</option>
+                      <option value="claude-sonnet-4-6">claude-sonnet-4-6 (고성능)</option>
+                      <option value="claude-opus-4-6">claude-opus-4-6 (최상위)</option>
+                      <option value="__custom__">직접 입력 ({llmSettings.model})</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            <div className="btn-row" style={{ margin: 0 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={analysisBusy || !llmSettings?.apiKeyConfigured || !llmSettings?.enabled || !llmSettings?.allowCompanyData}
+                onClick={async () => {
+                  setAnalysisBusy(true);
+                  setAnalysisError(null);
+                  setAnalysisNotice(null);
+                  try {
+                    const res = await api.generateReportAnalysis(evaluation.id, reportFrameworkId);
+                    setAnalysisMeta(res.analysis);
+                    setAnalysisSummary(res.analysis.summary);
+                    setAnalysisRisksText(res.analysis.keyRisks.join('\n'));
+                    setAnalysisRecsText(res.analysis.recommendations.join('\n'));
+                    setAnalysisNotice(`Claude AI(${res.analysis.model ?? ''})로 분석 코멘트를 생성·저장했습니다. 필요 시 아래에서 수정하세요.`);
+                  } catch (e) {
+                    setAnalysisError((e as Error).message);
+                  } finally {
+                    setAnalysisBusy(false);
+                  }
+                }}
+              >
+                <Sparkles size={14} /> {analysisBusy ? 'Claude AI 분석 생성 중...' : 'Claude AI로 분석 생성'}
+              </button>
+              {analysisMeta && (
+                <span className="badge badge-na">
+                  {analysisMeta.source === 'CLAUDE' ? 'Claude AI 생성본' : '담당자 작성본'} · {analysisMeta.updatedAt.slice(0, 10)}
+                </span>
+              )}
+            </div>
+
+            {analysisError && <div className="alert alert-error text-xs">{analysisError}</div>}
+            {analysisNotice && <div className="alert alert-info text-xs">{analysisNotice}</div>}
+
+            <label className="inv-field">
+              종합 요약 (PDF 최상단 문단)
+              <textarea
+                className="input-text"
+                rows={4}
+                value={analysisSummary}
+                onChange={(e) => setAnalysisSummary(e.target.value)}
+                placeholder="현재 준수 수준, 7일 변화 추세, 핵심 개선 방향을 2~4문장으로 입력하세요."
+              />
+            </label>
+            <div className="diff-grid">
+              <label className="inv-field">
+                주요 리스크 (한 줄에 하나)
+                <textarea
+                  className="input-text"
+                  rows={4}
+                  value={analysisRisksText}
+                  onChange={(e) => setAnalysisRisksText(e.target.value)}
+                  placeholder="예: 미충족 Critical 2건(접속기록·암호화)"
+                />
+              </label>
+              <label className="inv-field">
+                우선 권고 사항 (한 줄에 하나)
+                <textarea
+                  className="input-text"
+                  rows={4}
+                  value={analysisRecsText}
+                  onChange={(e) => setAnalysisRecsText(e.target.value)}
+                  placeholder="예: KMS 키 자동 교체 및 DB TLS 강제 적용"
+                />
+              </label>
+            </div>
+
+            <div className="btn-row" style={{ justifyContent: 'space-between', margin: 0 }}>
+              <button type="button" className="btn btn-outline" onClick={() => setShowAnalysisModal(false)}>
+                닫기
+              </button>
+              <div style={{ display: 'inline-flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  disabled={analysisBusy}
+                  onClick={async () => {
+                    setAnalysisBusy(true);
+                    setAnalysisError(null);
+                    setAnalysisNotice(null);
+                    try {
+                      const res = await api.saveReportAnalysis(
+                        evaluation.id,
+                        {
+                          summary: analysisSummary,
+                          keyRisks: analysisRisksText.split('\n').map((s) => s.trim()).filter(Boolean),
+                          recommendations: analysisRecsText.split('\n').map((s) => s.trim()).filter(Boolean),
+                        },
+                        reportFrameworkId,
+                      );
+                      setAnalysisMeta(res.analysis);
+                      setAnalysisNotice('분석 코멘트를 저장했습니다.');
+                    } catch (e) {
+                      setAnalysisError((e as Error).message);
+                    } finally {
+                      setAnalysisBusy(false);
+                    }
+                  }}
+                >
+                  저장
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={analysisBusy}
+                  onClick={async () => {
+                    setAnalysisBusy(true);
+                    setAnalysisError(null);
+                    try {
+                      if (analysisSummary.trim() || analysisRisksText.trim() || analysisRecsText.trim()) {
+                        const res = await api.saveReportAnalysis(
+                          evaluation.id,
+                          {
+                            summary: analysisSummary,
+                            keyRisks: analysisRisksText.split('\n').map((s) => s.trim()).filter(Boolean),
+                            recommendations: analysisRecsText.split('\n').map((s) => s.trim()).filter(Boolean),
+                          },
+                          reportFrameworkId,
+                        );
+                        setAnalysisMeta(res.analysis);
+                      }
+                      await api.downloadReport(evaluation.id, 'pdf', reportFrameworkId);
+                    } catch (e) {
+                      setAnalysisError((e as Error).message);
+                    } finally {
+                      setAnalysisBusy(false);
+                    }
+                  }}
+                >
+                  <FileText size={14} /> 저장 후 PDF 다운로드
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {selectedItem && (
         <div className="card detail-panel">
           <div className="section-header">

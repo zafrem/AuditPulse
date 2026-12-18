@@ -6,15 +6,27 @@ import { PROTO_PATH } from './paths.js';
 import { isProduction, safeEqual } from './auth.js';
 import { FACT_SCHEMA, validateFactValue } from './engine/schema.js';
 import { aggregateAgentFacts } from './engine/aggregator.js';
-import { mergeFacts } from './engine/merge.js';
+import { isOverrideActive, mergeFacts } from './engine/merge.js';
 import type { AuditPulseStore } from './db.js';
 import type { ContinuousMonitor } from './scheduler.js';
 import type { NotificationDispatcher } from './engine/notifications.js';
+import { ObservationScopeResolver, type ObservationScopeResult } from './engine/observationScope.js';
+import { listFrameworkPacks } from './engine/frameworks.js';
+import { hashToken, looksLikeGroupToken } from './engine/enrollmentTokens.js';
+import {
+  buildFactGroupDetail,
+  buildGroupOverviews,
+  createGroupKeyResolver,
+  DEFAULT_GROUP_BY,
+  DEFAULT_TOP_N,
+  groupObservations,
+} from './engine/groupAggregation.js';
 import type {
   AgentCollectorHealth,
   AgentFactObservationRecord,
   AgentNodeRecord,
   AggregatedFactSummary,
+  EvaluationRun,
   QueuedAgentCommand,
 } from './types.js';
 
@@ -99,13 +111,22 @@ export class AgentManagerCore {
   private readonly activeStreams = new Map<string, grpc.ServerDuplexStream<unknown, unknown>>();
   private grpcServer: grpc.Server | null = null;
   public boundPort: number | null = null;
+  /** 0이면 보고마다 즉시 평가(기본). 양수면 해당 창(ms) 동안 보고를 모아 1회만 집계·평가한다. */
+  private readonly evalDebounceMs: number;
+  private pendingFactKeys = new Set<string>();
+  private pendingAgents = new Set<string>();
+  private flushTimer: NodeJS.Timeout | null = null;
+  private lastExclusionSignature = '';
 
   constructor(
     private readonly store: AuditPulseStore,
     private readonly monitor: ContinuousMonitor,
     private readonly enrollmentToken = DEFAULT_ENROLLMENT_TOKEN,
     private readonly notifier?: NotificationDispatcher,
+    options?: { evalDebounceMs?: number },
   ) {
+    const envSec = Number(process.env.AGENT_EVAL_DEBOUNCE_SECONDS ?? 0);
+    this.evalDebounceMs = Math.max(0, options?.evalDebounceMs ?? (Number.isFinite(envSec) ? envSec * 1000 : 0));
     if (isProduction() && (enrollmentToken === DEV_ENROLLMENT_TOKEN || enrollmentToken.length < 16)) {
       throw new Error('운영 환경에서는 AGENT_ENROLLMENT_TOKEN을 기본값이 아닌 16자 이상의 값으로 설정해야 합니다.');
     }
@@ -127,7 +148,13 @@ export class AgentManagerCore {
   }
 
   public handleRegisterAgent(req: ProtoRegisterRequest) {
-    if (!req.enrollment_token || !safeEqual(req.enrollment_token, this.enrollmentToken)) {
+    // 전역 토큰 또는 그룹 등록 토큰(폐기·만료 전). 그룹 토큰은 서버가 정한 라벨을 자동 부여한다.
+    const isGlobal = Boolean(req.enrollment_token) && safeEqual(req.enrollment_token, this.enrollmentToken);
+    const groupToken =
+      !isGlobal && req.enrollment_token && looksLikeGroupToken(req.enrollment_token)
+        ? this.store.findActiveEnrollmentToken(hashToken(req.enrollment_token))
+        : null;
+    if (!isGlobal && !groupToken) {
       throw Object.assign(new Error('유효하지 않은 Enrollment Token입니다.'), {
         code: grpc.status.UNAUTHENTICATED,
       });
@@ -154,7 +181,8 @@ export class AgentManagerCore {
       osName: req.os_name || 'unknown',
       osVersion: req.os_version || '',
       capabilities: req.capabilities ?? [],
-      labels: req.labels ?? {},
+      // 서버가 토큰으로 정한 라벨이 에이전트가 주장한 값보다 우선한다(그룹을 에이전트가 스스로 고르지 못함).
+      labels: { ...(req.labels ?? {}), ...(groupToken?.labels ?? {}) },
       sessionToken,
       tokenExpiresAt,
       healthState: 'AGENT_HEALTH_STATE_ONLINE',
@@ -170,8 +198,9 @@ export class AgentManagerCore {
       `AGENT:${record.displayName}`,
       'AGENT_REGISTERED',
       agentId,
-      `host=${record.hostIdentifier}, type=${record.agentType}, zone=${record.networkZone}`,
+      `host=${record.hostIdentifier}, type=${record.agentType}, zone=${record.networkZone}${groupToken ? `, enrollmentGroup=${groupToken.name}` : ''}`,
     );
+    if (groupToken) this.store.touchEnrollmentToken(groupToken.id);
 
     return {
       agent_id: agentId,
@@ -241,6 +270,7 @@ export class AgentManagerCore {
     const now = new Date().toISOString();
     let acceptedCount = 0;
     const rejections: Array<{ fact_key: string; code: string; detail: string }> = [];
+    const touchedKeys = new Set<string>();
 
     for (const obs of req.observations ?? []) {
       const extracted = extractTypedValue(obs);
@@ -279,6 +309,7 @@ export class AgentManagerCore {
       };
 
       this.store.upsertAgentFactObservation(record);
+      touchedKeys.add(obs.fact_key);
       acceptedCount += 1;
     }
 
@@ -293,23 +324,18 @@ export class AgentManagerCore {
     });
 
     let evaluationRunId = '';
+    let evaluationTriggered = false;
     if (acceptedCount > 0) {
-      // 모든 에이전트 관측값을 보수적으로 집계(Worst-Case Aggregation)하여 중앙 Posture 스냅샷 갱신
-      const allObservations = this.store.listAllAgentFactObservations();
-      const { factUpdates } = aggregateAgentFacts(allObservations);
-
-      const currentPosture = this.store.getCurrentPosture();
-      const nextPosture = {
-        ...currentPosture,
-        id: `posture-agt-${Date.now()}`,
-        updatedAt: now,
-        // 자동 수집값 우선. 단, 사유 코드와 함께 설정된 유효한 수동 오버라이드는 유지한다.
-        facts: mergeFacts(currentPosture.facts, factUpdates, { actor: `AGENT:${agent.displayName}` }).facts,
-      };
-      this.store.savePostureSnapshot(nextPosture);
-
-      const evalRun = this.monitor.executeEvaluation('POSTURE_UPDATE', `AGENT:${agent.displayName}`);
-      evaluationRunId = evalRun.id;
+      if (this.evalDebounceMs <= 0) {
+        // 즉시 모드: 이번 보고로 바뀐 팩트 키만 재집계(Worst-Case)하고 평가 1회 실행
+        evaluationRunId = this.applyFactsAndEvaluate(touchedKeys, `AGENT:${agent.displayName}`)?.id ?? '';
+        evaluationTriggered = evaluationRunId !== '';
+      } else {
+        // 디바운스 모드: 변경 키만 쌓아 두고 창이 끝날 때 한 번에 집계·평가한다.
+        for (const k of touchedKeys) this.pendingFactKeys.add(k);
+        this.pendingAgents.add(agent.displayName);
+        this.scheduleFlush();
+      }
     }
 
     this.store.saveAgentReport({
@@ -334,9 +360,189 @@ export class AgentManagerCore {
       accepted_count: acceptedCount,
       rejected_count: rejections.length,
       rejections,
-      evaluation_triggered: acceptedCount > 0,
+      evaluation_triggered: evaluationTriggered,
       evaluation_run_id: evaluationRunId,
     };
+  }
+
+  /** 인벤토리·스코프 결정으로 관측 필터 컨텍스트를 만든다. 제외 결정이 없으면 null(필터 생략). */
+  private buildScopeContext(): { resolver: ObservationScopeResolver; frameworkIds: string[] } | null {
+    const resolver = new ObservationScopeResolver(this.store.listInventory(), this.store.listAssetScopeDecisions());
+    if (!resolver.hasExclusions()) return null;
+    return { resolver, frameworkIds: listFrameworkPacks().map((p) => p.manifest.id) };
+  }
+
+  /**
+   * 변경된 팩트 키만 집계해 Posture에 병합하고 평가를 1회 실행한다.
+   * 모든 인증에서 OUT_OF_SCOPE인 자산의 관측은 집계에서 제외하며, 한 키의 관측이 전부 제외되면
+   * 이전에 에이전트가 채운 값을 스키마 기본값으로 되돌린다(낡은 값이 남아 거짓 충족되는 것을 방지).
+   */
+  private applyFactsAndEvaluate(factKeys: Iterable<string>, actor: string): EvaluationRun | null {
+    const keys = Array.from(new Set(factKeys));
+    if (keys.length === 0) return null;
+    let observations = this.store.listAgentFactObservationsByKeys(keys);
+    const fullyExcluded = new Set<string>();
+    const ctx = this.buildScopeContext();
+    if (ctx) {
+      const part = ctx.resolver.partition(observations, ctx.frameworkIds, 'ALL_FRAMEWORKS');
+      observations = part.included;
+      const includedKeys = new Set(part.included.map((o) => o.factKey));
+      for (const e of part.excluded) if (!includedKeys.has(e.observation.factKey)) fullyExcluded.add(e.observation.factKey);
+    }
+    const { factUpdates } = aggregateAgentFacts(observations);
+    const now = new Date();
+    const currentPosture = this.store.getCurrentPosture();
+    const facts = mergeFacts(currentPosture.facts, factUpdates, { actor }).facts;
+    for (const key of fullyExcluded) {
+      const ex = facts[key];
+      if (!ex || ex.source !== 'AGENT_GRPC' || isOverrideActive(ex, now)) continue;
+      const field = FACT_SCHEMA.find((f) => f.key === key);
+      if (!field) continue;
+      facts[key] = {
+        value: Array.isArray(field.defaultValue) ? [...field.defaultValue] : field.defaultValue,
+        source: 'DEFAULT',
+        collectedAt: now.toISOString(),
+      };
+    }
+    this.store.savePostureSnapshot({
+      ...currentPosture,
+      id: `posture-agt-${Date.now()}`,
+      updatedAt: now.toISOString(),
+      facts,
+    });
+    return this.monitor.executeEvaluation('POSTURE_UPDATE', actor);
+  }
+
+  /** 스코프·인벤토리 변경 후 저장된 모든 관측값을 다시 집계해 반영한다. 관측이 없으면 null. */
+  public refreshAggregation(actor: string): EvaluationRun | null {
+    const all = this.store.listAllAgentFactObservations();
+    if (all.length === 0) return null;
+    // 제외 대상 집합이 직전과 같으면(예: 스코프와 무관한 자산 수정) 재평가하지 않는다.
+    const ctx = this.buildScopeContext();
+    const signature = ctx
+      ? ctx.resolver
+          .partition(all, ctx.frameworkIds, 'ALL_FRAMEWORKS')
+          .excluded.map((e) => `${e.observation.agentId}|${e.observation.factKey}|${e.observation.targetResource}`)
+          .sort()
+          .join('\n')
+      : '';
+    if (signature === this.lastExclusionSignature) return null;
+    this.lastExclusionSignature = signature;
+    return this.applyFactsAndEvaluate(new Set(all.map((o) => o.factKey)), actor);
+  }
+
+  /** 저장된 그룹 기준(태그 키). 설정이 없거나 더 이상 유효하지 않으면 기본값(env). */
+  public getGroupBy(): string[] {
+    try {
+      const raw = JSON.parse(this.store.getMeta('group_by', '')) as unknown;
+      const known = new Set(this.store.listTagDefinitions(true).map((d) => d.key));
+      if (Array.isArray(raw) && raw.length > 0 && raw.every((k) => typeof k === 'string' && known.has(k))) return raw as string[];
+    } catch {
+      /* 기본값 사용 */
+    }
+    return [...DEFAULT_GROUP_BY];
+  }
+
+  public setGroupBy(groupBy: string[]): void {
+    this.store.setMeta('group_by', JSON.stringify(groupBy));
+  }
+
+  /**
+   * 태그 그룹별 집계 보기. factKey가 없으면 그룹 개요(충족률·최악 대상 Top N),
+   * 있으면 그 팩트의 그룹별 값·최악 대상 Top N. 스코프 필터는 getAggregatedFacts와 같은 기준.
+   */
+  public getGroupView(opts: { groupBy?: string[]; frameworkId?: string; factKey?: string; topN?: number }) {
+    const groupBy = opts.groupBy && opts.groupBy.length > 0 ? opts.groupBy : this.getGroupBy();
+    const topN = opts.topN ?? DEFAULT_TOP_N;
+    const resolver = new ObservationScopeResolver(this.store.listInventory(), this.store.listAssetScopeDecisions());
+    const all = this.store.listAllAgentFactObservations();
+    let observations = all;
+    let excluded = 0;
+    let unmapped = 0;
+    let indirect = 0;
+    const frameworkIds = listFrameworkPacks().map((p) => p.manifest.id);
+    const part = resolver.partition(all, frameworkIds, opts.frameworkId ? { frameworkId: opts.frameworkId } : 'ALL_FRAMEWORKS');
+    observations = part.included;
+    excluded = part.excluded.length;
+    unmapped = part.unmapped.length;
+    indirect = part.indirect.length;
+
+    const keyOf = createGroupKeyResolver(
+      this.store.listInventory(),
+      this.store.listTagDefinitions(true),
+      this.store.listAssetTags(),
+      groupBy,
+    );
+    const groups = groupObservations(observations, resolver, keyOf);
+    const base = {
+      generatedAt: new Date().toISOString(),
+      groupBy,
+      frameworkId: opts.frameworkId ?? null,
+      topN,
+      scope: { totalObservations: all.length, included: observations.length, excluded, unmapped, indirect },
+    };
+    if (opts.factKey) {
+      return { ...base, factKey: opts.factKey, ...buildFactGroupDetail(groups, opts.factKey, topN) };
+    }
+    return { ...base, groups: buildGroupOverviews(groups, topN) };
+  }
+
+  /** 스코프 필터 적용 현황(제외·미매핑·간접 대상 수와 예시). */
+  public getScopeSummary(): {
+    filterActive: boolean;
+    totalObservations: number;
+    excluded: number;
+    unmapped: number;
+    indirect: number;
+    excludedTargets: Array<{ assetId: string; assetName: string; targetResource: string }>;
+    unmappedTargets: string[];
+  } {
+    const all = this.store.listAllAgentFactObservations();
+    const resolver = new ObservationScopeResolver(this.store.listInventory(), this.store.listAssetScopeDecisions());
+    const frameworkIds = listFrameworkPacks().map((p) => p.manifest.id);
+    const part: ObservationScopeResult = resolver.partition(all, frameworkIds, 'ALL_FRAMEWORKS');
+    const uniq = <T,>(xs: T[], key: (x: T) => string) => Array.from(new Map(xs.map((x) => [key(x), x])).values());
+    return {
+      filterActive: resolver.hasExclusions(),
+      totalObservations: all.length,
+      excluded: part.excluded.length,
+      unmapped: part.unmapped.length,
+      indirect: part.indirect.length,
+      excludedTargets: uniq(part.excluded, (e) => e.assetId + e.observation.targetResource)
+        .slice(0, 20)
+        .map((e) => ({ assetId: e.assetId, assetName: e.assetName, targetResource: e.observation.targetResource })),
+      unmappedTargets: uniq(part.unmapped, (o) => o.targetResource || o.hostIdentifier)
+        .slice(0, 20)
+        .map((o) => o.targetResource || o.hostIdentifier),
+    };
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushTimer) return; // 첫 보고 시점 기준 고정 창(스로틀): 보고가 계속 와도 지연이 무한정 늘지 않는다.
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      try {
+        this.flushPending();
+      } catch (err) {
+        this.store.addAuditLog('AGENT_MANAGER', 'AGENT_BATCH_EVALUATION_FAILED', '-', String((err as Error)?.message ?? err));
+      }
+    }, this.evalDebounceMs);
+    this.flushTimer.unref?.();
+  }
+
+  /** 대기 중인 보고를 즉시 집계·평가한다. 대기분이 없으면 null. */
+  public flushPending(): EvaluationRun | null {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    const keys = this.pendingFactKeys;
+    const agents = Array.from(this.pendingAgents);
+    this.pendingFactKeys = new Set();
+    this.pendingAgents = new Set();
+    if (keys.size === 0) return null;
+    const actor = agents.length === 1 ? `AGENT:${agents[0]}` : `AGENT_BATCH:${agents.length}agents`;
+    return this.applyFactsAndEvaluate(keys, actor);
   }
 
   public queueCollectNow(agentId: string, actor = 'Compliance Admin'): QueuedAgentCommand {
@@ -406,8 +612,15 @@ export class AgentManagerCore {
     return marked;
   }
 
-  public getAggregatedFacts(): AggregatedFactSummary[] {
-    return aggregateAgentFacts(this.store.listAllAgentFactObservations()).summaries;
+  /** frameworkId를 주면 그 인증 기준 스코프로, 생략하면 전사 Posture와 같은 기준(모든 인증에서 제외된 자산만 뺌)으로 집계한다. */
+  public getAggregatedFacts(frameworkId?: string, maxListed?: number): AggregatedFactSummary[] {
+    let observations = this.store.listAllAgentFactObservations();
+    const resolver = new ObservationScopeResolver(this.store.listInventory(), this.store.listAssetScopeDecisions());
+    if (resolver.hasExclusions()) {
+      const ids = listFrameworkPacks().map((p) => p.manifest.id);
+      observations = resolver.partition(observations, ids, frameworkId ? { frameworkId } : 'ALL_FRAMEWORKS').included;
+    }
+    return aggregateAgentFacts(observations, new Date(), maxListed ? { maxListed } : undefined).summaries;
   }
 
   private authenticateAgent(agentId: string, authToken?: string): AgentNodeRecord {
@@ -572,6 +785,11 @@ export class AgentManagerCore {
   }
 
   public stopGrpcServer(): void {
+    try {
+      this.flushPending(); // 종료 전 대기 중인 보고 반영
+    } catch {
+      /* 종료 경로에서는 무시 */
+    }
     if (this.grpcServer) {
       this.grpcServer.forceShutdown();
       this.grpcServer = null;

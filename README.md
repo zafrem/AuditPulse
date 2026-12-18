@@ -5,9 +5,10 @@
 
 > **처음 방문하셨나요?** 개발자와 인증 담당자가 매주 함께 보는 입문서 **[docs/GETTING-STARTED.md](docs/GETTING-STARTED.md)**와 **[주요 보안 인증 비교 가이드](docs/FRAMEWORKS-OVERVIEW.md)**부터 읽어보세요.
 
-![AuditPulse 워크스루 미리보기](docs/screenshots/walkthrough.gif)
+[![AuditPulse 사용 프로세스 워크스루 미리보기](docs/screenshots/walkthrough.gif)](docs/screenshots/process-walkthrough.mp4)
 
-*가상 데모 데이터(`아크메 핀테크 (Demo)`, ISMS-P 91% / 7대 프레임워크 동시 평가) 기준 연속 화면 미리보기 — `npm run seed:demo` 또는 UI 상단 **데이터 초기화** 모달에서 동일 데이터를 바로 체험할 수 있습니다.*
+> **[고화질 사용 프로세스 동영상 보기 (MP4 · 1280×800 · ~27초)](docs/screenshots/process-walkthrough.mp4)** — **도입 → 심사 → 상시 운영** 4단계 순서(`OVERVIEW` → `STEP 01` 자산 식별·태그·스코프·암호화 수집기 설정 → `STEP 02` 에이전트·아키텍처·정형 입력·증적 → `STEP 03` 멀티 프레임워크 대시보드·드릴다운·사규 분석 → `STEP 04` 개선 과제·감사 로그·제출)
+> *(GitHub README는 상대 경로 `.mp4` 인라인 재생을 지원하지 않아 미리보기 GIF를 함께 배치했습니다. 이미지를 클릭하거나 위 링크로 MP4를 바로 재생할 수 있습니다.)*
 
 ## 문서 안내
 
@@ -16,6 +17,8 @@
 | 문서 | 대상 / 목적 |
 | --- | --- |
 | [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) | **개발자 · 인증 담당자 입문 가이드** — 원리, 역할별 1주차 학습 로드맵, 주간 점검 루틴, 용어 사전 |
+| [docs/MENU-GUIDE.md](docs/MENU-GUIDE.md) | **메뉴별 화면 설명** — 사이드바 메뉴 순서대로 스크린샷과 기능·사용법 정리 (증적 등록, 자료 요청·독촉, 태그·스코프, PDF 분석 코멘트 포함) |
+| [docs/SCALE-GROUPING-DESIGN.md](docs/SCALE-GROUPING-DESIGN.md) | **대규모 환경 설계안(제안)** — 계정 수십 · DB 수천 대를 허브·직접 수집 혼용 + 태그 그룹 집계 + Top N 화면으로 다루는 방법과 단계별 계획 |
 | [docs/FRAMEWORKS-OVERVIEW.md](docs/FRAMEWORKS-OVERVIEW.md) | **주요 보안 인증 한눈에 비교** — ISMS-P · ISO 27001 · SOC 2 · CSAP · 사내 정책 차이 및 우선순위 |
 | [frameworks/README.md](frameworks/README.md) | **프레임워크 팩 가이드** — `frameworks/*/` 구조 및 새 인증·사내 내규 팩 추가 방법 |
 
@@ -67,11 +70,11 @@
 
 ## 화면
 
-가상 데모 데이터(`아크메 핀테크 (Demo)`) 기준 주요 화면입니다(실제 회사 데이터 아님).
+가상 데모 데이터(`아크메 핀테크 (Demo)`) 기준 주요 화면입니다(실제 회사 데이터 아님). 메뉴별 전체 화면과 사용법은 **[docs/MENU-GUIDE.md](docs/MENU-GUIDE.md)**에서 확인할 수 있습니다.
 
 ### 멀티 프레임워크 대시보드 · 인증별 상세 드릴다운
 
-한 번 수집한 공통 팩트로 **ISMS-P(91%) · ISO 27001(88%) · SOC 2(83.3%) · CSAP(77.8%) · 전자금융규정(70%) · PCI-DSS(66.7%) · 사내 사규(61.5%)**를 동시 판정하고, 각 카드에서 상세 판정표와 통제코드별 **증적 ZIP 바인더**를 바로 확인할 수 있습니다.
+한 번 수집한 공통 팩트로 **ISMS-P · ISO 27001 · SOC 2 · CSAP · 전자금융규정 · PCI-DSS · 사내 사규**를 동시 판정하고, 각 카드에서 상세 판정표와 통제코드별 **증적 ZIP 바인더**를 바로 확인할 수 있습니다.
 
 | 멀티 프레임워크 대시보드 · 리포트 | 인증별 강화 기준 상세 드릴다운 (PCI-DSS) |
 | --- | --- |
@@ -174,7 +177,7 @@ npm test
 | 분류 | 환경변수 | 설명 |
 | --- | --- | --- |
 | **서버 · 인증** | `PORT`, `AUDITPULSE_API_TOKENS`, `CORS_ORIGINS` | HTTP 포트(기본 `4000`), RBAC 토큰(`이름:ROLE:토큰`, 운영 필수), 허용 출처 |
-| **gRPC · 에이전트** | `AGENT_ENROLLMENT_TOKEN`, `GRPC_TLS_CERT/KEY/CA`, `AGENT_TLS_*` | 에이전트 등록 토큰(운영 시 기본값 금지) 및 gRPC TLS/mTLS |
+| **gRPC · 에이전트** | `AGENT_ENROLLMENT_TOKEN`, `AGENT_EVAL_DEBOUNCE_SECONDS`, `AGENT_AWS_ACCOUNTS(_FILE)`, `AGENT_AWS_ASSUME_ROLE_NAME`, `AGENT_COLLECT_JITTER_PERCENT`, `GRPC_TLS_CERT/KEY/CA`, `AGENT_TLS_*` | 에이전트 등록 토큰(운영 시 기본값 금지), 보고 일괄 평가 창(초, 0=즉시), gRPC TLS/mTLS |
 | **평가 · 감사 · 암호화** | `CONTINUOUS_INTERVAL_SECONDS`, `AUDIT_LOG_EXPORT`, `EVIDENCE_ENCRYPTION_KEY` | 상시 평가 주기(기본 `300`초), 감사 로그 JSONL 내보내기, 증적·Webhook URL AES-256-GCM 키 |
 | **법령 · AI (선택)** | `LAW_API_OC`, `LAW_SYNC_INTERVAL_HOURS`, `ANTHROPIC_API_KEY`, `LAW_LLM_MODEL` | 국가법령정보센터 Open API 키, 법령 동기화 주기(기본 `24`h), Claude API 키 및 모델 |
 | **알림 (선택)** | `ALERT_WEBHOOK_URL`, `ALERT_CHANNEL_TYPE`, `ALLOW_PRIVATE_WEBHOOK_URL` | Slack/Generic Webhook 실시간 알림(SSRF 기본 차단, 사내 릴레이 허용 시 `ALLOW_PRIVATE_WEBHOOK_URL=true`) |

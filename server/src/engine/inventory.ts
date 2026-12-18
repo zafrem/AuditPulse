@@ -11,12 +11,25 @@ export const SYSTEM_TYPES = [
   'GCP_PROJECT',
   'AZURE_SUBSCRIPTION',
   'WEB_APP',
+  'SERVICE',
+  'NETWORK_DEVICE',
+  'STORAGE',
+  'SAAS',
   'OTHER',
 ] as const;
 export type SystemType = (typeof SYSTEM_TYPES)[number];
 
 export const ENVIRONMENTS = ['PROD', 'STAGING', 'DEV'] as const;
 export type Environment = (typeof ENVIRONMENTS)[number];
+
+export const MANAGEMENT_STATUSES = [
+  'UNIDENTIFIED',
+  'MANAGED',
+  'DECOMMISSIONING',
+  'DECOMMISSIONED',
+  'EXCLUDED',
+] as const;
+export type ManagementStatus = (typeof MANAGEMENT_STATUSES)[number];
 
 export interface InventorySystem {
   id: string;
@@ -26,9 +39,21 @@ export interface InventorySystem {
   owner: string;
   hasPersonalData: boolean;
   note: string;
+  parentId: string | null;
+  canonicalKey: string;
+  managementStatus: ManagementStatus;
   createdAt: string;
   updatedAt: string;
 }
+
+export type InventorySystemInput = Omit<
+  InventorySystem,
+  'id' | 'createdAt' | 'updatedAt' | 'parentId' | 'canonicalKey' | 'managementStatus'
+> & {
+  parentId?: string | null;
+  canonicalKey?: string;
+  managementStatus?: ManagementStatus;
+};
 
 export interface CollectorBundle {
   /** 연동 수단 이름 */
@@ -121,6 +146,10 @@ export const COLLECTOR_CATALOG: Record<SystemType, CollectorBundle | null> = {
   GCP_PROJECT: null,
   AZURE_SUBSCRIPTION: null,
   WEB_APP: null,
+  SERVICE: null,
+  NETWORK_DEVICE: null,
+  STORAGE: null,
+  SAAS: null,
   OTHER: null,
 };
 
@@ -296,5 +325,25 @@ export function validateInventoryInput(body: unknown): { ok: true; value: Omit<I
   const owner = typeof b.owner === 'string' ? b.owner.trim() : '';
   const note = typeof b.note === 'string' ? b.note.trim() : '';
   if (owner.length > 80 || note.length > 500) return { ok: false, message: '담당자는 80자, 메모는 500자 이내여야 합니다.' };
-  return { ok: true, value: { name, type: b.type as SystemType, environment, owner, hasPersonalData: b.hasPersonalData === true, note } };
+  const parentId = typeof b.parentId === 'string' && b.parentId.trim() ? b.parentId.trim() : null;
+  const canonicalKey = typeof b.canonicalKey === 'string' ? b.canonicalKey.trim() : '';
+  if (canonicalKey.length > 240) return { ok: false, message: '정규화 식별자(canonicalKey)는 240자 이내여야 합니다.' };
+  const managementStatus = (b.managementStatus ?? 'MANAGED') as ManagementStatus;
+  if (!MANAGEMENT_STATUSES.includes(managementStatus)) {
+    return { ok: false, message: `관리 상태는 ${MANAGEMENT_STATUSES.join(', ')} 중 하나여야 합니다.` };
+  }
+  return {
+    ok: true,
+    value: {
+      name,
+      type: b.type as SystemType,
+      environment,
+      owner,
+      hasPersonalData: b.hasPersonalData === true,
+      note,
+      parentId,
+      canonicalKey,
+      managementStatus,
+    },
+  };
 }

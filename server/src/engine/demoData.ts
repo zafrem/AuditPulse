@@ -740,8 +740,55 @@ export async function seedDemoData(
   );
   store.upsertArchitectureRequest(r3);
 
-  // 8. 최종 평가 실행 + 감사 로그 기록
+  // 8. 최종 평가 실행 + 과거 7일 일별 스냅샷 시드 + 감사 로그 기록
   const latestRun = monitor.executeEvaluation('POSTURE_UPDATE', actor);
+  const todaySnap = store.listDailyMetricSnapshots(1)[0];
+  const baseFwRates = todaySnap?.frameworkRates ?? {};
+  const fwShiftFactor: Record<string, number> = {
+    'isms-p': 1.0,
+    csap: 1.2,
+    efsr: 0.9,
+    'internal-policy': 0.8,
+    iso27001: 1.1,
+    'pci-dss': 0.7,
+    soc2: 1.3,
+  };
+  const invCount = store.listInventory().length;
+  const openCount = store.listActionItems().filter((a) => a.status === 'OPEN' || a.status === 'IN_PROGRESS').length;
+  const totalFail = latestRun.summary.failCount + latestRun.summary.partialCount;
+  const offsets: Array<{ d: number; rateDiff: number; passDiff: number; failDiff: number; warnDiff: number; assetDiff: number; actionDiff: number }> = [
+    { d: -7, rateDiff: -4.2, passDiff: -4, failDiff: 2, warnDiff: 1, assetDiff: -1, actionDiff: 3 },
+    { d: -6, rateDiff: -3.6, passDiff: -3, failDiff: 2, warnDiff: 1, assetDiff: -1, actionDiff: 3 },
+    { d: -5, rateDiff: -2.8, passDiff: -3, failDiff: 1, warnDiff: 1, assetDiff: -1, actionDiff: 2 },
+    { d: -4, rateDiff: -2.1, passDiff: -2, failDiff: 1, warnDiff: 1, assetDiff: 0, actionDiff: 2 },
+    { d: -3, rateDiff: -1.4, passDiff: -1, failDiff: 1, warnDiff: 0, assetDiff: 0, actionDiff: 1 },
+    { d: -2, rateDiff: -0.9, passDiff: -1, failDiff: 0, warnDiff: 0, assetDiff: 0, actionDiff: 1 },
+    { d: -1, rateDiff: -0.3, passDiff: 0, failDiff: 0, warnDiff: 0, assetDiff: 0, actionDiff: 0 },
+  ];
+  for (const o of offsets) {
+    const dt = isoDateOffset(o.d);
+    const frameworkRates: Record<string, number> = {};
+    for (const [fwId, curRate] of Object.entries(baseFwRates)) {
+      const factor = fwShiftFactor[fwId] ?? 1.0;
+      frameworkRates[fwId] = Math.max(0, Math.min(100, Math.round((curRate + o.rateDiff * factor) * 10) / 10));
+    }
+    store.upsertDailyMetricSnapshot({
+      snapshotDate: dt,
+      capturedAt: `${dt}T09:00:00.000Z`,
+      complianceRate: Math.max(0, Math.min(100, Math.round((latestRun.summary.complianceRate + o.rateDiff) * 10) / 10)),
+      passCount: Math.max(0, latestRun.summary.passCount + o.passDiff),
+      failCount: Math.max(0, totalFail + o.failDiff),
+      warnCount: Math.max(0, latestRun.summary.warnCount + o.warnDiff),
+      unknownCount: latestRun.summary.unknownCount ?? 0,
+      naCount: latestRun.summary.naCount,
+      totalRules: latestRun.summary.totalRules,
+      assetCount: Math.max(0, invCount + o.assetDiff),
+      unidentifiedAssetCount: 0,
+      openActionCount: Math.max(0, openCount + o.actionDiff),
+      evaluationId: `eval-demo-${dt}`,
+      frameworkRates,
+    });
+  }
   store.addAuditLog(
     actor,
     'DEMO_DATA_SEEDED',

@@ -623,3 +623,80 @@ export function computeUnifiedStrictestBaseline(
     items,
   };
 }
+
+/**
+ * 특정 프레임워크 투영 결과(FrameworkEvaluationView)를 공용 리포트 생성기(PDF/Excel/CSV/MD/JSON)가
+ * 소비하는 EvaluationRun 형태로 변환한다.
+ */
+export function projectFrameworkViewToEvaluationRun(view: FrameworkEvaluationView, baseRun: EvaluationRun): EvaluationRun {
+  const ruleById = new Map(baseRun.results.map((r) => [r.ruleId, r]));
+  const sevRank: Record<RuleEvaluationItem['severity'], number> = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
+
+  const results: RuleEvaluationItem[] = view.controls.map((ctrl) => {
+    const linked = ctrl.linkedRuleIds.map((id) => ruleById.get(id)).filter((r): r is RuleEvaluationItem => Boolean(r));
+    const worstSev =
+      linked.length > 0
+        ? linked.reduce((best, cur) => (sevRank[cur.severity] < sevRank[best] ? cur.severity : best), linked[0].severity)
+        : 'MEDIUM';
+    const lawReferences = linked.flatMap((r) => r.lawReferences).slice(0, 6);
+    const primary = linked.find((r) => r.status === 'FAIL' || r.status === 'PARTIAL' || r.status === 'WARN') ?? linked[0];
+    const isUnmapped = ctrl.status === 'UNMAPPED';
+    return {
+      ruleId: primary?.ruleId ?? `FW-${view.framework.id.toUpperCase()}-${ctrl.code}`,
+      ruleVersion: view.framework.version,
+      domain: ctrl.domain as RuleEvaluationItem['domain'],
+      ismspControlCode: ctrl.code,
+      ismspControlName: ctrl.name,
+      title: ctrl.name,
+      severity: worstSev,
+      status: ctrl.status === 'UNMAPPED' ? 'UNKNOWN' : ctrl.status,
+      reason: isUnmapped ? '매핑된 점검 규칙이 없습니다.' : ctrl.reasons.join(' / ') || (primary?.reason ?? '-'),
+      observedFacts: primary?.observedFacts ?? {},
+      dataQuality: primary?.dataQuality,
+      evidenceStatus: primary?.evidenceStatus,
+      lawReferences,
+      remediation: primary?.remediation ?? {
+        title: `${ctrl.code} 통제 보완`,
+        action: isUnmapped ? '해당 통제코드에 대한 수동 증적 또는 Crosswalk 규칙을 매핑하세요.' : '연결된 통제 기준을 충족하도록 설정 및 증적을 보완하세요.',
+        references: [],
+      },
+    };
+  });
+
+  const criticalFailCount = results.filter((r) => (r.status === 'FAIL' || r.status === 'PARTIAL') && r.severity === 'CRITICAL').length;
+  const highFailCount = results.filter((r) => (r.status === 'FAIL' || r.status === 'PARTIAL') && r.severity === 'HIGH').length;
+
+  return {
+    ...baseRun,
+    rulesetVersion: `${view.framework.shortName} ${view.framework.version}`,
+    lawBaselineVersion: view.framework.jurisdiction,
+    summary: {
+      totalRules: view.summary.totalControls,
+      applicableRules: view.summary.applicableControls,
+      passCount: view.summary.passCount,
+      warnCount: view.summary.warnCount,
+      partialCount: view.summary.partialCount,
+      failCount: view.summary.failCount,
+      naCount: view.summary.naCount,
+      unknownCount: view.summary.unknownCount + view.summary.unmappedCount,
+      complianceRate: view.summary.complianceRate,
+      previousComplianceRate: null,
+      deltaRate: null,
+      criticalFailCount,
+      highFailCount,
+      domainSummaries: view.domainSummaries.map((d) => ({
+        domain: d.domain as RuleEvaluationItem['domain'],
+        total: d.total,
+        applicable: d.applicable,
+        pass: d.pass,
+        warn: d.warn,
+        partial: d.partial,
+        fail: d.fail,
+        na: d.na,
+        unknown: d.unknown + d.unmapped,
+        complianceRate: d.complianceRate,
+      })),
+    },
+    results,
+  };
+}

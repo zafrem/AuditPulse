@@ -356,6 +356,8 @@ export interface AggregatedFactSummary {
   aggregationMode: AggregationMode;
   aggregatedValue: boolean | string | number | string[];
   contributingCount: number;
+  /** 가장 약한 관측 전체 개수(weakestAgents가 잘려도 원래 개수) */
+  weakestTotal?: number;
   weakestAgents: Array<{
     agentId: string;
     displayName: string;
@@ -370,6 +372,7 @@ export interface AggregatedFactSummary {
     agentId: string;
     displayName: string;
     hostIdentifier: string;
+    targetResource?: string;
     value: boolean | string | number | string[];
     collectedAt: string;
   }>;
@@ -551,4 +554,17 @@ export interface PolicyDocumentRecord {
   importedBy: string;
   importedAt: string;
   updatedAt: string;
+}
+
+/** 그룹 등록 토큰: 이 토큰으로 등록한 에이전트에 서버가 정한 라벨을 자동 부여한다(토큰 원문은 저장하지 않음). */
+export interface AgentEnrollmentTokenRecord {
+  id: string;
+  name: string;
+  labels: Record<string, string>;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+  useCount: number;
 }
